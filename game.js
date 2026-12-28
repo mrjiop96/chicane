@@ -247,6 +247,7 @@ window.addEventListener('keydown', e => {
   if (state.testMode) return;
   // Shift key (any: left or right) toggles camera mode. We use keydown +
   // !repeat so holding it down doesn't flap.
+  if (state.tool === 'blocks') return;
   if (e.key === 'Shift' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
     setCameraMode(!_cameraModeActive);
     e.preventDefault();
@@ -7063,6 +7064,7 @@ const _puffs = new THREE.InstancedMesh(
   new THREE.MeshStandardMaterial({ flatShading: true, roughness: 1, envMapIntensity: 0.6 }), PARTICLE_COUNT);
 _puffs.instanceColor = new THREE.InstancedBufferAttribute(_pCol, 3);
 _puffs.frustumCulled = false;
+for (const m of [_particles, _puffs]) for (let i = 0; m.isInstancedMesh && i < m.count; i++) m.setMatrixAt(i, new THREE.Matrix4().makeScale(0, 0, 0));   // rien tant qu'aucune fumée n'est émise
 scene.add(_puffs);
 const _puffM = new THREE.Matrix4(), _puffQ = new THREE.Quaternion(), _puffE = new THREE.Euler(), _puffV = new THREE.Vector3(), _puffS = new THREE.Vector3();
 function updatePuffs() {
@@ -7979,6 +7981,7 @@ renderer.domElement.addEventListener('pointermove', (e) => {
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (state.testMode) return;
   if (e.button === 1) return; // middle mouse = orbit
+  if (state.tool === 'blocks') return;   // blocs : la souris ne sert qu'à déplacer la vue
   // Don't run tool actions while camera mode is active — left click moves the camera
   if (_cameraModeActive) return;
   // Édition seulement sur l'onglet « Éditer » (évite de sculpter par erreur depuis Créer/Jouer/Circuit)
@@ -8054,7 +8057,7 @@ window.addEventListener('pointerup', (e) => {
   // Commit the undo snapshot for sculpt/paint strokes
   if (wasEditing) commitUndoTransaction();
   // Any pointerup outside test mode is a candidate edit — mark dirty
-  if (!state.testMode && !e.target.closest?.('#startScreen, .modal-backdrop, #blocksSection')) markDirty();
+  if (!state.testMode && state.tool !== 'blocks' && !e.target.closest?.('#startScreen, .modal-backdrop, #blocksSection')) markDirty();
 });
 
 // Wheel: adjust brush size with Alt held, otherwise let OrbitControls zoom
@@ -12508,32 +12511,77 @@ function setTrackPoints(track) {
 // ── Plaques turbo ──
 const padGroup = new THREE.Group();
 scene.add(padGroup);
-const _padTex = (() => {
-  const c = document.createElement('canvas'); c.width = 128; c.height = 128;
-  const g = c.getContext('2d');
-  g.fillStyle = '#ff9d1e'; g.fillRect(0, 0, 128, 128);
-  g.strokeStyle = '#fff6c8'; g.lineWidth = 17; g.lineJoin = 'miter';
-  for (const y of [22, 64, 106, 148]) { g.beginPath(); g.moveTo(16, y); g.lineTo(64, y - 34); g.lineTo(112, y); g.stroke(); }
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  return t;
-})();
-const _padMat = new THREE.MeshBasicMaterial({ map: _padTex, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -10, polygonOffsetUnits: -10 });
+// Plaque sombre encadrée, chevrons lumineux qui défilent, ailerons de chaque côté.
 const PAD_LEN = 7, PAD_HALF_W = 2.6;
+const _padCanvas = (w, h, draw) => {
+  const c = document.createElement('canvas'); c.width = w; c.height = h; draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t;
+};
+const _padPlateTex = _padCanvas(384, 512, (g, w, h) => {
+  g.fillStyle = '#23262d'; g.beginPath(); g.roundRect(4, 4, w - 8, h - 8, 46); g.fill();
+  g.lineWidth = 14; g.strokeStyle = '#fff3d6'; g.beginPath(); g.roundRect(15, 15, w - 30, h - 30, 38); g.stroke();
+  g.lineWidth = 9; g.strokeStyle = '#ff8a1c'; g.beginPath(); g.roundRect(34, 34, w - 68, h - 68, 26); g.stroke();
+});
+const _padArrowTex = _padCanvas(256, 128, (g, w, h) => {
+  // un chevron épais, dégradé du rouge (queue) au jaune (pointe), qui se répète sans couture
+  const l = g.createLinearGradient(0, h, 0, 0); l.addColorStop(0, '#ff4a1c'); l.addColorStop(0.55, '#ff9d1e'); l.addColorStop(1, '#ffe873');
+  g.fillStyle = l;
+  for (const y of [-h, 0, h]) { g.beginPath(); g.moveTo(10, y + 92); g.lineTo(w / 2, y + 12); g.lineTo(w - 10, y + 92); g.lineTo(w - 10, y + 150); g.lineTo(w / 2, y + 70); g.lineTo(10, y + 150); g.fill(); }
+});
+_padArrowTex.wrapT = THREE.RepeatWrapping;
+const _padMat = (map, k) => new THREE.MeshBasicMaterial({ map, transparent: true, depthWrite: false, toneMapped: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -14 - k, polygonOffsetUnits: -14 - k });
+const _padPlateMat = _padMat(_padPlateTex, 0), _padArrowMat = _padMat(_padArrowTex, 4);
+const _padFinMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5 });
+const _padGlowMat = new THREE.MeshBasicMaterial({ color: 0xffb52e, toneMapped: false });
 function rebuildPads() {
   while (padGroup.children.length) { const m = padGroup.children[0]; m.geometry.dispose(); padGroup.remove(m); }
   if (!splineSamples.length) return;
+  const N = splineSamples.length;
   for (const q of state.pads) {
-    const s = splineSamples[nearestSplineIdx(q.x, q.z)];
+    const i0 = nearestSplineIdx(q.x, q.z), s = splineSamples[i0], sx = Math.sin(q.a), sz = Math.cos(q.a);
     q.y = s.y;
-    const g = new THREE.PlaneGeometry(PAD_HALF_W * 2, PAD_LEN);
-    g.rotateX(-Math.PI / 2);
-    const m = new THREE.Mesh(g, _padMat);
-    m.rotation.y = q.a + Math.PI;
-    m.position.set(q.x, s.y + 0.15, q.z);
-    m.renderOrder = 11;
-    padGroup.add(m);
+    const at = (u, v) => [q.x + sx * v + sz * u, q.z + sz * v - sx * u];       // u : travers, v : sens de la course
+    const roadY = v => {                                                       // hauteur de la route, pente comprise
+      const [x, z] = at(0, v), i = nearestSplineIdx(x, z, s.y), a = splineSamples[i], t = splineTangents[i], d = (x - a.x) * t.x + (z - a.z) * t.z;
+      const b = splineSamples[Math.max(0, Math.min(N - 1, i + (d > 0 ? 1 : -1)))], l = Math.hypot(b.x - a.x, b.z - a.z) || 1;
+      return a.y + (b.y - a.y) * Math.min(1, Math.abs(d) / l);
+    };
+    const sheet = (hw, hl, y, mat, rep, order) => {
+      const pos = [], uv = [], idx = [], R = 10;
+      for (let r = 0; r <= R; r++) for (const e of [-1, 1]) {
+        const v = -hl + 2 * hl * r / R, [x, z] = at(e * hw, v);
+        pos.push(x, roadY(v) + y, z); uv.push((e + 1) / 2, r / R * rep);
+        if (r && e > 0) { const k = r * 2; idx.push(k - 2, k - 1, k, k - 1, k + 1, k); }
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); g.setIndex(idx);
+      const m = new THREE.Mesh(g, mat); m.renderOrder = order; padGroup.add(m);
+    };
+    sheet(PAD_HALF_W, PAD_LEN / 2, 0.16, _padPlateMat, 1, 11);
+    sheet(PAD_HALF_W - 0.62, PAD_LEN / 2 - 0.62, 0.18, _padArrowMat, 4, 12);
+    // Ailerons : hors de la chaussée, et jamais sur une autre portion de piste ni sur un pont.
+    const solid = [], glow = [], off = state.roadWidth / 2 + 1.25;
+    if (sampleSegmentType[i0] !== 'bridge') for (const sd of [-1, 1]) for (let k = 0; k < 3; k++) {
+      const v = -2.3 + k * 2.1, h = 0.75 + k * 0.28, [x, z] = at(sd * off, v), y = roadY(v) - 0.05;
+      if (splineSamples.some(o => Math.hypot(o.x - x, o.z - z) < state.roadWidth / 2 + 0.6)) continue;
+      const fin = (w, y0, y1, a, b) => {                                        // lame penchée vers l'avant
+        const f = new THREE.Shape(); f.moveTo(a + y0 * 0.75, y0); f.lineTo(b + y0 * 0.75, y0); f.lineTo(b + y1 * 0.75, y1); f.lineTo(a + y1 * 0.75, y1);
+        return new THREE.ExtrudeGeometry(f, { depth: w, bevelEnabled: false }).translate(0, 0, -w / 2).rotateY(-Math.PI / 2 + q.a).translate(x, y, z);
+      };
+      solid.push(_tint(new RoundedBoxGeometry(0.5, 0.22, 1.5, 1, 0.06).rotateY(q.a).translate(x + sx * 0.25, y + 0.08, z + sz * 0.25), 0x2b2f36));
+      solid.push(_tint(fin(0.24, 0.12, h, -0.45, 0.25), k % 2 ? 0xf6f1e8 : 0xd8362a));
+      glow.push(fin(0.28, 0.12, h + 0.03, 0.25, 0.42));
+    }
+    if (solid.length) {
+      const m = new THREE.Mesh(mergeGeometries(solid), _padFinMat); m.castShadow = true; padGroup.add(m);
+      padGroup.add(new THREE.Mesh(mergeGeometries(glow), _padGlowMat));
+    }
   }
+}
+function animatePads(t) {
+  if (!state.pads.length) return;
+  _padArrowTex.offset.y = -(t * 1.6) % 1;
+  _padGlowMat.color.setRGB(1, 0.52 + 0.22 * Math.sin(t * 6), 0.10 + 0.10 * Math.sin(t * 6));
 }
 function checkPads(c, pos) {
   for (const q of state.pads) {
@@ -12665,6 +12713,70 @@ const _ghostArrow = new THREE.Mesh(
 _ghostArrow.visible = false;
 scene.add(_ghostArrow);
 
+// Caméra de construction : gauche = attraper le terrain, droite = tourner,
+// molette = zoom vers la souris ; au doigt : un doigt glisse, deux zooment et tournent.
+const _bcam = { on: false, fly: null };
+function syncBuildCamera(dt) {
+  const on = state.tool === 'blocks' && state.uiTab === 'edit' && !state.testMode && !_paused && !multi.active && $('startScreen').style.display === 'none';
+  if (on !== _bcam.on) {
+    _bcam.on = on; _bcam.fly = null;
+    $('buildCam').style.display = on ? '' : 'none';
+    renderer.domElement.classList.toggle('grab', on);
+    if (on) {
+      if (_cameraModeActive) setCameraMode(false);
+      controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.ROTATE, RIGHT: THREE.MOUSE.ROTATE };
+      controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
+    } else if (!_specControlsOn) {
+      controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.ROTATE, RIGHT: null };
+      controls.touches = { ONE: null, TWO: THREE.TOUCH.DOLLY_PAN };
+    }
+    controls.zoomToCursor = on; controls.panSpeed = on ? 1 : 1.2; controls.rotateSpeed = on ? 0.7 : 1;
+    controls.minDistance = on ? 22 : 10; controls.maxDistance = on ? 280 : 200; controls.maxPolarAngle = Math.PI * (on ? 0.43 : 0.49);
+  }
+  if (!on) return;
+  const f = _bcam.fly;
+  if (f) {                                             // trajet doux vers la vue demandée
+    f.t = Math.min(1, f.t + dt / 0.45);
+    const k = f.t * f.t * (3 - 2 * f.t), a = f.a0 + (f.a1 - f.a0) * k, e = f.e0 + (f.e1 - f.e0) * k, d = f.d0 + (f.d1 - f.d0) * k;
+    controls.target.lerpVectors(f.p0, f.p1, k);
+    camera.position.set(controls.target.x + Math.sin(a) * Math.cos(e) * d, controls.target.y + Math.sin(e) * d, controls.target.z + Math.cos(a) * Math.cos(e) * d);
+    if (f.t >= 1) _bcam.fly = null;
+  }
+  // On ne peut pas perdre la carte de vue.
+  const lim = TERRAIN_SIZE / 2, T = controls.target, x = Math.max(-lim, Math.min(lim, T.x)), z = Math.max(-lim, Math.min(lim, T.z));
+  camera.position.x += x - T.x; camera.position.z += z - T.z; camera.position.y -= T.y; T.set(x, 0, z);
+}
+function buildFly({ to, turn = 0, zoom = 1, dist, tilt }) {
+  const v = camera.position.clone().sub(controls.target), d = v.length(), a = Math.atan2(v.x, v.z), e = Math.asin(v.y / d), g = _bcam.fly;
+  const base = g ? { a: g.a1, d: g.d1, e: g.e1, p: g.p1 } : { a, d, e, p: controls.target };   // clics rapides : ils s'ajoutent
+  _bcam.fly = { t: 0, a0: a, a1: base.a + turn, d0: d, d1: Math.max(26, Math.min(270, dist || base.d * zoom)), e0: e, e1: tilt || base.e, p0: controls.target.clone(), p1: (to || base.p).clone() };
+}
+// Toute la piste à l'écran, au-dessus de la barre de blocs.
+function buildSeeAll() {
+  if (!roadPoints.length) return;
+  const b = new THREE.Box3().setFromPoints(roadPoints), c = b.getCenter(new THREE.Vector3()).setY(0), s = b.getSize(new THREE.Vector3());
+  const free = Math.max(0.4, $('blocksSection').getBoundingClientRect().top / innerHeight), r = Math.max(24, Math.hypot(s.x, s.z) / 2 + 8);
+  const h = Math.tan(camera.fov * Math.PI / 360), dist = Math.min(270, r / (h * Math.min(camera.aspect, free * 1.15)));
+  const v = camera.position.clone().sub(controls.target).setY(0).normalize();
+  c.addScaledVector(v, dist * h * (1 - free) * 1.1);                                       // remonte la piste au-dessus de la barre
+  buildFly({ to: c, dist, tilt: 0.95 });
+}
+// Après une pose : si le bout de la piste sort de la vue, la caméra glisse jusqu'à lui.
+function buildFollow() {
+  if (!_bcam.on || !state.pieces?.length) return;
+  const e = buildTrack(state.pieces, builderOrigin(), false).end, p = new THREE.Vector3(e.x + Math.sin(e.a) * 12, e.h, e.z + Math.cos(e.a) * 12);
+  const n = p.clone().project(camera), bar = 1 - 2 * $('blocksSection').getBoundingClientRect().top / innerHeight;
+  const d = camera.position.distanceTo(controls.target);
+  if (d > 70 && Math.abs(n.x) < 0.8 && n.y < 0.72 && n.y > bar + 0.18) return;
+  buildFly({ to: p.setY(0), dist: Math.max(d, 85) });      // assez loin pour voir le bloc d'après
+}
+for (const ev of ['pointerdown', 'wheel']) renderer.domElement.addEventListener(ev, () => { _bcam.fly = null; }, { passive: true, capture: true });
+$('buildCam').addEventListener('click', e => {
+  const k = e.target.closest('[data-cam]')?.dataset.cam;
+  if (k === 'all') buildSeeAll();
+  else if (k) buildFly({ left: { turn: -Math.PI / 4 }, right: { turn: Math.PI / 4 }, in: { zoom: 0.72 }, out: { zoom: 1.38 } }[k]);
+});
+
 function builderOrigin() {
   if (!builder.origin) builder.origin = { x: 0, z: -TERRAIN_SIZE * 0.12, a: Math.PI / 2, h: 1.2 };
   return builder.origin;
@@ -12700,6 +12812,7 @@ function builderAdd(key) {
   builder.msg = '';
   applyPieces(next, false);
   commitUndoTransaction();
+  buildFollow();
 }
 // Aperçu à la souris : le prochain bloc en jaune (rouge s'il ne passe pas).
 const _preview = new THREE.Mesh(new THREE.BufferGeometry(),
@@ -12753,6 +12866,7 @@ function builderClose() {
   builder.msg = 'Boucle fermée ! Essaie-la ou choisis un décor.';
   applyPieces(state.pieces, true);
   commitUndoTransaction();
+  if (_bcam.on) buildSeeAll();
 }
 // Essayer / Enregistrer ferment la boucle tout seuls.
 function builderTest() {
@@ -12837,7 +12951,7 @@ const PIECE_PATHS = {
     if (b && e.pointerType === 'mouse' && !b.disabled) builderPreview(b.dataset.piece);
   });
   grid.addEventListener('pointerleave', () => builderPreview(null));
-  $('blocksUndo').addEventListener('click', builderUndo);
+  $('blocksUndo').addEventListener('click', () => { builderUndo(); buildFollow(); });
   $('blocksClose').addEventListener('click', builderClose);
   $('blocksTest').addEventListener('click', builderTest);
   $('blocksSave').addEventListener('click', builderSave);
@@ -12853,7 +12967,7 @@ const PIECE_PATHS = {
     hideStartScreen();
     setPanelTab('edit');
     setTool('blocks');
-    camera.position.set(70, 120, 105); controls.target.set(0, 0, 0);
+    { const o = builderOrigin(); controls.target.set(o.x + 14, 0, o.z + 10); camera.position.set(o.x + 40, 72, o.z + 72); }
     // Une première droite est déjà posée : on voit tout de suite où ça part.
     applyPieces(['S'], false);
   });
@@ -14370,6 +14484,8 @@ function tick() {
   updateSunShadow();
   updateBackdrop();
   updateScenery();
+  animatePads(now / 1000);
+  syncBuildCamera(dt);
 
   // While paused, don't touch the car, AI, camera or editor logic — the
   // scene must remain exactly as it was at the moment of pausing.

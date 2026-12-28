@@ -2139,3 +2139,18 @@
   }
   .garage-reset-btn:hover { background: rgba(255,255,255,0.09); color: #fff; border-color: rgba(255,255,255,0.24); }
   .garage-reset-btn:active { transform: translateY(1px); }
+
+/* Caméra de construction : boutons et rappel des gestes */
+canvas.grab { cursor: grab; }
+canvas.grab:active { cursor: grabbing; }
+#buildCam { position: fixed; left: 14px; top: 14px; z-index: 20; pointer-events: none; }
+#buildCam .bc-btns { display: flex; gap: 6px; pointer-events: auto; width: max-content; }
+#buildCam button { display: flex; align-items: center; gap: 7px; height: 42px; min-width: 42px; padding: 0 10px; border: 1px solid rgba(255,255,255,.10); border-radius: 9px; background: rgba(20,25,34,.92); color: #fff6e4; font: 700 13px/1 inherit; font-family: inherit; cursor: pointer; }
+#buildCam button:hover { background: #2a3342; border-color: #ffc62e; }
+#buildCam svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+#buildCam .bc-hint { margin-top: 8px; width: max-content; padding: 6px 10px; border-radius: 8px; background: rgba(20,25,34,.78); color: #d9d3c6; font-size: 12px; }
+#buildCam .bc-hint b { color: #ffc62e; font-weight: 700; margin-left: 9px; }
+#buildCam .bc-hint b:first-child { margin-left: 0; }
+#buildCam .bc-touch { display: none; }
+@media (pointer: coarse) { #buildCam .bc-mouse { display: none; } #buildCam .bc-touch { display: block; } }
+@media (max-height: 480px) { #buildCam { left: 8px; top: 8px; } #buildCam button { height: 38px; min-width: 38px; } #buildCam .bc-hint { font-size: 11px; margin-top: 5px; } }
