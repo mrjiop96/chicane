@@ -468,10 +468,8 @@ export function creerRendu({ renderer, scene, water }) {
   }
 
   // Poussière : nuages doux au lieu des petits blocs.
-  function poussiere(pointsMat, blocs) {
-    blocs.visible = false;
-    pointsMat.uniforms.tBruit = V(bruit); pointsMat.uniforms.uLum = lumPoudre; pointsMat.uniforms.uScale.value = 950;
-    pointsMat.vertexShader = pointsMat.vertexShader.replace('varying float vA;', 'varying float vA; varying float vI;').replace('vC = color;', 'vC = color; vI = float(gl_VertexID);').replace('min(180.0', 'min(420.0');
+  function poussiere(pointsMat) {
+    pointsMat.uniforms.tBruit = V(bruit); pointsMat.uniforms.uLum = lumPoudre;
     pointsMat.fragmentShader = `varying vec3 vC; varying float vA; varying float vI; uniform sampler2D tBruit; uniform float uLum;
       void main() { vec2 q = gl_PointCoord - 0.5; float d = length(q) * 2.0, n = texture2D(tBruit, gl_PointCoord * 0.22 + vec2(vI * 0.37, vI * 0.73)).b;
         float a = smoothstep(1.0, 0.1, d + (n - 0.5) * 1.3) * min(1.0, vA * 1.6); if (a < 0.01) discard;

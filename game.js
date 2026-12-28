@@ -536,7 +536,9 @@ function applyTimeOfDay(key) {
   // Ciel (dégradé) + reflets (env map PMREM)
   SKY.zenith = p.sky.zenith; SKY.horizon = p.sky.horizon; SKY.ground = p.sky.ground;
   if (skyTexture && !RENDU) skyTexture.dispose();
-  const W = RENDU ? METEO[(state.testMode && state.meteo) || 'sec'] || METEO.sec : null;      // météo : en course seulement
+  const W = METEO[(state.testMode && state.meteo) || 'sec'] || METEO.sec;      // météo : en course seulement
+  const teinte = W.teinte && !RENDU ? new THREE.Color(W.teinte).multiplyScalar(p.moon > 0.9 ? 0.18 : p.moon > 0 ? 0.6 : 1) : null;
+  if (teinte) for (const k of ['zenith', 'horizon', 'ground']) SKY[k] = new THREE.Color(SKY[k]).lerp(teinte, k === 'horizon' ? 0.92 : W.gris).getHex();
   skyTexture = RENDU ? RENDU.ciel(p, W) : buildSkyTexture(SKY);
   scene.background = skyTexture;
   if (_envRT) _envRT.dispose();
@@ -547,7 +549,9 @@ function applyTimeOfDay(key) {
   // Brouillard (couleur de l'horizon, distances proportionnelles à la map)
   const sz = (typeof TERRAIN_SIZE !== 'undefined') ? TERRAIN_SIZE : 80;
   scene.fog = new THREE.Fog(SKY.horizon, sz * p.fog[0], sz * p.fog[1]);
-  if (RENDU) { scene.fog.color.copy(RENDU.brume); if (W.brume) { scene.fog.near = sz * W.brume[0]; scene.fog.far = sz * W.brume[1]; } METEO_FX.choisir(state.testMode ? state.meteo : 'sec'); }
+  if (RENDU) scene.fog.color.copy(RENDU.brume);
+  if (W.brume) { scene.fog.near = sz * W.brume[0]; scene.fog.far = sz * W.brume[1]; }
+  if (METEO_FX) { METEO_FX.choisir(state.testMode ? state.meteo : 'sec'); }
 
   // Lumière clé (soleil le jour / lune la nuit)
   sun.color.setHex(p.sun.color);
@@ -562,6 +566,10 @@ function applyTimeOfDay(key) {
   // Exposition
   renderer.toneMappingExposure = p.exposure;
   if (RENDU) { hemi.intensity *= 0.36; fill.intensity *= 0.4; sun.intensity *= 1.55 * (W.soleil ?? 1); hemi.intensity *= W.gris ? 1.5 : 1; }   // le ciel éclaire à leur place
+  else if (W.gris) { const gris = new THREE.Color(W.teinte).lerp(new THREE.Color(0xffffff), 0.35); sun.intensity *= 0.3 + W.soleil * 0.8; sun.color.lerp(gris, 0.6); hemi.color.lerp(gris, 0.7); hemi.groundColor.lerp(gris, 0.5); fill.color.lerp(gris, 0.8); fill.intensity *= 0.6; hemi.intensity *= W.blanc ? 1.15 : 1.9; }
+  _particleLum.value = RENDU ? 1 : (p.moon > 0.9 ? 0.3 : p.moon > 0 ? 0.7 : 1) * (W.gris ? 0.85 : 1);
+  if (!RENDU) solMeteo(W);
+  _expo = renderer.toneMappingExposure;
 
   // Étoiles / lune / phares
   if (starField) { starField.visible = p.stars > 0 && !(W && W.gris); starField.material.opacity = p.stars; }
@@ -570,7 +578,7 @@ function applyTimeOfDay(key) {
     moonGroup.children[1].material.opacity = p.moon;            // disque
     moonGroup.children[0].material.opacity = 0.22 * p.moon;     // halo
   }
-  if (typeof tintBackdrop === 'function') tintBackdrop(p);
+  if (typeof tintBackdrop === 'function') tintBackdrop(p, teinte);
   _todHeadlights = W && W.gris ? Math.max(p.headlights, 0.45) : p.headlights;      // phares allumés par mauvais temps
   _todLampFactor = p.lamp || 0;
   updateSkyDynamic();
@@ -763,10 +771,38 @@ function applyCircuitStyle(key) {
 }
 
 // Rendu « Réaliste » (rendu.js) : choisi dans Options > Image, ou forcé par ?rendu=realiste / affiche. null = style Affiche.
+let _expo = 1;
+const _particleLum = { value: 1 };      // la fumée s'assombrit avec le jour
 let RENDU = null, METEO_FX = null, _eclair = 0;
+// Style Affiche : neige posée sur tout ce qui regarde le ciel, sol foncé et luisant sous la pluie.
+const _solU = { uBlancA: { value: 0 }, uEauA: { value: 0 } };
+function solMeteo(W) {
+  _solU.uBlancA.value = W.blanc || 0; _solU.uEauA.value = W.mouille || 0;
+  if (!W.blanc && !W.mouille) return;
+  const autos = new Set([car.group, ghost.group, ...aiState.cars.map(a => a.group)]);
+  const voir = o => {
+    if (autos.has(o)) return;
+    for (const m of o.isMesh ? [].concat(o.material) : []) {
+      if (!m.isMeshStandardMaterial || m.userData.meteo) continue;
+      m.userData.meteo = true;
+      const sol = roadMesh && o === roadMesh ? '0.42' : '0.86';       // la piste reste lisible sous la neige
+      const avant = m.onBeforeCompile, cle = m.customProgramCacheKey();
+      m.onBeforeCompile = (sh, r) => {
+        avant.call(m, sh, r); Object.assign(sh.uniforms, _solU);
+        sh.fragmentShader = 'uniform float uBlancA, uEauA;\n' + sh.fragmentShader.replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+          { float haut = dot(normal, normalize((viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz));
+            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.86, 0.90, 0.96), uBlancA * ${sol} * smoothstep(0.25, 0.65, haut));
+            float eau = uEauA * smoothstep(0.5, 0.9, haut); diffuseColor.rgb *= 1.0 - 0.38 * eau; roughnessFactor = mix(roughnessFactor, 0.32, eau * 0.8); }`);
+      };
+      m.customProgramCacheKey = () => 'meteo' + sol + '|' + cle; m.needsUpdate = true;
+    }
+    o.children.forEach(voir);
+  };
+  voir(scene);
+}
 const METEO_FORCEE = (() => { const k = new URLSearchParams(location.search).get('meteo'); return Object.prototype.hasOwnProperty.call(METEO, k) ? k : null; })();      // ?meteo=neige : pour les essais
 // Météo de la course en cours ('sec' ailleurs : éditeur, multi, style Affiche).
-function meteoCourse() { return RENDU && state.testMode && !multi.active ? state.meteo : 'sec'; }
+function meteoCourse() { return state.testMode && !multi.active ? state.meteo : 'sec'; }
 const VEUT_REALISTE = !NO_GPU && (() => {
   let v = new URLSearchParams(location.search).get('rendu');
   if (!v) try { v = localStorage.getItem('terrain-editor:rendu'); } catch (_) {}
@@ -891,9 +927,10 @@ const water = new THREE.Mesh(waterGeo, waterMat);
 water.visible = false;
 water.renderOrder = 1;
 scene.add(water);
+if (!NO_GPU) METEO_FX = creerMeteo(scene);
 if (VEUT_REALISTE) {
   RENDU = creerRendu({ renderer, scene, water });
-  METEO_FX = creerMeteo(scene);
+  document.documentElement.classList.add('realiste');   // photo d'accueil assortie
   terrainMat.flatShading = false; terrainMat.envMapIntensity = 0.7;
 }
 
@@ -6057,7 +6094,7 @@ const GameAudio = (function () {
     const styleKey = (typeof state !== 'undefined' && state.testMode && state.terrainTheme === 'karting')
       ? 'kart' : (typeof carConfig !== 'undefined' && carConfig.style);
     const r = conduite(dt || 0.016, { sf, gaz: thr, frein: actionDown('brake') || touchAxis.drive < -0.05 || _pad.drive < -0.05, pente: car.airborne ? 0 : Math.sin(car.pitch || 0), volant, glisse, boost, air: !!car.airborne, calme: MOTEURS[styleKey]?.calme });
-    const t = ctx.currentTime, W = (RENDU && METEO[state.meteo]) || METEO.sec;
+    const t = ctx.currentTime, W = METEO[state.meteo] || METEO.sec;
     // Moteur de la voiture choisie (kart sur les pistes de karting).
     const M = MOTEURS[styleKey] || MOTEURS.classique;
     if (engineSrc) {
@@ -6205,7 +6242,7 @@ function readGamepad() {
 }
 
 // Tenue de route selon la météo. En ligne, chacun a la sienne à l'écran : tout le monde roule sur le sec.
-function route() { return (RENDU && !multi.active && METEO[state.meteo]?.route) || ROUTE_SECHE; }
+function route() { return (!multi.active && METEO[state.meteo]?.route) || ROUTE_SECHE; }
 
 function updateCar(dt) {
   // Freeze car during pre-race countdown or after finish
@@ -7147,23 +7184,25 @@ _particleGeo.setAttribute('aAlpha', new THREE.BufferAttribute(_pAlpha, 1));
 // Bouffées rondes aux bords fondus (et non des carrés).
 const _particleMat = new THREE.ShaderMaterial({
   transparent: true, depthWrite: false,
-  uniforms: { uScale: { value: 600 } },
+  uniforms: { uScale: { value: 600 }, uJour: _particleLum },
   vertexShader: `
     attribute vec3 color; attribute float aSize; attribute float aAlpha;
-    varying vec3 vC; varying float vA; uniform float uScale;
+    varying vec3 vC; varying float vA; varying float vI; uniform float uScale;
     void main() {
-      vC = color; vA = aAlpha;
+      vC = color; vA = aAlpha; vI = float(gl_VertexID);
       vec4 mv = modelViewMatrix * vec4(position, 1.0);
-      gl_PointSize = min(180.0, aSize * uScale / max(0.5, -mv.z));
+      gl_PointSize = min(uScale * 0.36, aSize * uScale / max(0.5, -mv.z));
       gl_Position = projectionMatrix * mv;
     }`,
   fragmentShader: `
-    varying vec3 vC; varying float vA;
-    void main() {
-      float d = length(gl_PointCoord - 0.5) * 2.0;
-      float a = smoothstep(1.0, 0.25, d) * vA;
+    varying vec3 vC; varying float vA; varying float vI; uniform float uJour;
+    void main() {                       // nuage rond et doux : bord irrégulier, dessus clair, dessous ombré
+      vec2 q = (gl_PointCoord - 0.5) * 2.0; float an = atan(q.y, q.x), d = length(q);
+      float bord = 0.80 + 0.07 * sin(an * 3.0 + vI * 1.7) + 0.05 * sin(an * 5.0 - vI * 2.3);
+      float a = smoothstep(bord, bord * 0.35, d) * min(0.85, vA * 2.4);
       if (a < 0.01) discard;
-      gl_FragColor = vec4(vC, a);
+      float h = clamp(0.5 - q.y * 0.55 - q.x * 0.15, 0.0, 1.0);
+      gl_FragColor = vec4(vC * uJour * mix(vec3(0.60, 0.58, 0.62), vec3(1.0), h), a);
       #include <colorspace_fragment>
     }`,
 });
@@ -7171,27 +7210,7 @@ const _particles = new THREE.Points(_particleGeo, _particleMat);
 _particles.frustumCulled = false;
 _particles.renderOrder = 12;
 scene.add(_particles);
-// Cœur des bouffées : petits blocs taillés, comme sur l'affiche.
-const _puffs = new THREE.InstancedMesh(
-  new THREE.IcosahedronGeometry(1, 0),
-  new THREE.MeshStandardMaterial({ flatShading: true, roughness: 1, envMapIntensity: 0.6 }), PARTICLE_COUNT);
-_puffs.instanceColor = new THREE.InstancedBufferAttribute(_pCol, 3);
-_puffs.frustumCulled = false;
-for (const m of [_particles, _puffs]) for (let i = 0; m.isInstancedMesh && i < m.count; i++) m.setMatrixAt(i, new THREE.Matrix4().makeScale(0, 0, 0));   // rien tant qu'aucune fumée n'est émise
-scene.add(_puffs);
-if (RENDU) RENDU.poussiere(_particleMat, _puffs);
-const _puffM = new THREE.Matrix4(), _puffQ = new THREE.Quaternion(), _puffE = new THREE.Euler(), _puffV = new THREE.Vector3(), _puffS = new THREE.Vector3();
-function updatePuffs() {
-  for (let i = 0; i < PARTICLE_COUNT; i++) {
-    const k = _pLife[i] > 0 ? _pLife[i] / _pMaxLife[i] : 0;          // 1 → 0
-    const r = k > 0 ? _pSize[i] * 0.15 * Math.min(1, k * 2.2) : 0;     // gonfle puis se résorbe
-    _puffV.set(_pPos[i*3], _pPos[i*3+1], _pPos[i*3+2]);
-    _puffQ.setFromEuler(_puffE.set(i * 1.3 + k * 2, i * 2.1, k));
-    _puffM.compose(_puffV, _puffQ, _puffS.setScalar(r));
-    _puffs.setMatrixAt(i, _puffM);
-  }
-  _puffs.instanceMatrix.needsUpdate = _puffs.instanceColor.needsUpdate = true;
-}
+if (RENDU) RENDU.poussiere(_particleMat);
 let _pHead = 0;
 
 function spawnDust(x, y, z, color, vx, vy, vz, life = 1.0) {
@@ -7234,7 +7253,6 @@ function _particleGeom_needsUpdate() {
   _particleGeo.attributes.color.needsUpdate = true;
   _particleGeo.attributes.aSize.needsUpdate = true;
   _particleGeo.attributes.aAlpha.needsUpdate = true;
-  updatePuffs();
 }
 
 // Spawn dust at car wheel positions when on a soft surface
@@ -7247,7 +7265,7 @@ function emitLandingDust(force) {
 }
 const DUSTY_SURFACES = new Set(['herbe', 'terre', 'neige', 'sable']);
 function emitCarDust(carPos, carHeading, velocity, surface) {
-  const W = RENDU && METEO[state.meteo];                   // gerbes d'eau, de neige ou de sable, même sur la route
+  const W = METEO[state.meteo];                   // gerbes d'eau, de neige ou de sable, même sur la route
   if (W && surface && (W.mouille > 0.6 || W.blanc || W.poudre)) surface = { name: 'neige', color: W.blanc ? [0.8, 0.84, 0.9] : W.poudre ? [0.5, 0.36, 0.2] : [0.32, 0.37, 0.42] };
   if (!surface || !surface.color || !DUSTY_SURFACES.has(surface.name)) return;
   if (Math.abs(velocity) < 1.5) return;
@@ -7591,7 +7609,6 @@ function loadCircuitRecord(id) {
 }
 
 function enterTestMode(aiCount = 0) {
-  if (typeof endGuide === 'function') endGuide();   // pas de tuto pendant une course
   if (objectInstances.length > 0) rebuildInstances();
   if (roadPoints.length >= 2) rebuildRoad();
   if (_cameraModeActive) setCameraMode(false);   // clean up before race
@@ -7972,100 +7989,6 @@ function refreshShortcutLabels() {
       : '<kbd>—</kbd>';
   });
 }
-function setBindingHint(msg) {
-  const el = $('bindingHint');
-  if (el) el.textContent = msg || '';
-}
-function applyBindingsChanged() {
-  saveBindings();
-  renderBindingsList();
-  refreshShortcutLabels();
-}
-let _capturing = null;   // { action, slot, el }
-function cancelCapture() {
-  if (_capturing && _capturing.el) _capturing.el.classList.remove('listening');
-  _capturing = null;
-}
-function renderBindingsList() {
-  const wrap = $('bindingsList');
-  if (!wrap) return;
-  cancelCapture();
-  wrap.innerHTML = '';
-  for (const action of EDIT_ACTIONS) {
-    // Sous-titres de groupe
-    if (action === 'tool_sculpt' || action === 'brush_minus' || action === 'cam_recenter') {
-      const head = document.createElement('div');
-      head.style.cssText = 'font-size:11px;color:var(--muted);margin:8px 0 2px;font-weight:600';
-      head.textContent = action === 'tool_sculpt' ? 'Outils'
-        : action === 'brush_minus' ? 'Pinceau' : 'Caméra';
-      wrap.appendChild(head);
-    }
-    const row = document.createElement('div');
-    row.className = 'binding-row';
-    const lbl = document.createElement('div');
-    lbl.className = 'binding-label';
-    lbl.textContent = ACTION_LABELS[action] || action;
-    const keysWrap = document.createElement('div');
-    keysWrap.className = 'binding-keys';
-    for (let slot = 0; slot < 2; slot++) {
-      const cap = document.createElement('button');
-      cap.className = 'key-cap';
-      cap.dataset.action = action;
-      cap.dataset.slot = String(slot);
-      cap.textContent = keyDisplayName((controlBindings[action] || [])[slot]);
-      keysWrap.appendChild(cap);
-    }
-    row.appendChild(lbl);
-    row.appendChild(keysWrap);
-    wrap.appendChild(row);
-  }
-}
-// Délégation : clic sur une touche → écoute la prochaine frappe.
-$('bindingsList').addEventListener('click', (e) => {
-  const cap = e.target.closest('.key-cap');
-  if (!cap) return;
-  cancelCapture();
-  _capturing = { action: cap.dataset.action, slot: parseInt(cap.dataset.slot, 10), el: cap };
-  cap.classList.add('listening');
-  cap.textContent = '…';
-});
-// Capture phase → intercepte la frappe avant les raccourcis du jeu.
-window.addEventListener('keydown', (e) => {
-  if (!_capturing) return;
-  e.preventDefault();
-  e.stopImmediatePropagation();
-  const k = e.key.toLowerCase();
-  if (k === 'escape') { renderBindingsList(); return; }   // annule la capture
-  if (RESERVED_KEYS[k]) {
-    setBindingHint('« ' + keyDisplayName(k) + ' » est réservée par le système.');
-    cancelCapture(); renderBindingsList();
-    return;
-  }
-  const target = _capturing.action;
-  // Réassignation exclusive : retire cette touche partout ailleurs (et du même
-  // bouton s'il l'avait déjà) pour qu'aucune touche ne serve à deux actions.
-  // Limité aux actions de CONSTRUCTION (les touches de course sont figées).
-  let stolenFrom = null;
-  for (const a of EDIT_ACTIONS) {
-    const before = controlBindings[a].length;
-    controlBindings[a] = controlBindings[a].filter(x => x !== k);
-    if (a !== target && controlBindings[a].length !== before) stolenFrom = a;
-  }
-  const arr = controlBindings[target];
-  arr.splice(Math.min(_capturing.slot, arr.length), 0, k);
-  controlBindings[target] = arr.slice(0, 2);
-  setBindingHint(stolenFrom
-    ? 'ℹ️ « ' + keyDisplayName(k) + ' » retirée de « ' + ACTION_LABELS[stolenFrom] + ' » (déjà utilisée).'
-    : '');
-  applyBindingsChanged();
-}, true);
-
-$$('resetBindingsBtn').on && $$('resetBindingsBtn').on('click', () => {
-  for (const a of EDIT_ACTIONS) controlBindings[a] = DEFAULT_BINDINGS[a].slice();
-  setBindingHint('Raccourcis de construction réinitialisés.');
-  applyBindingsChanged();
-});
-
 // --- Mode tactile (pills) ---
 function refreshTouchPills() {
   document.querySelectorAll('#touchModePills .pill').forEach(p => {
@@ -8081,13 +8004,6 @@ document.querySelectorAll('#touchModePills .pill').forEach(p => {
   });
 });
 
-function openControlsModal() {
-  setBindingHint('');
-  renderBindingsList();
-  refreshTouchPills();
-  $('controlsModal').style.display = 'flex';
-}
-$$('openControlsBtn').on && $$('openControlsBtn').on('click', openControlsModal);
 // Affiche les touches courantes dans la fenêtre Raccourcis et l'Aide au chargement.
 refreshShortcutLabels();
 
@@ -8197,7 +8113,7 @@ window.addEventListener('keydown', (e) => {
   // Esc when paused: resume the race. Must run BEFORE the state.testMode gate
   // because pausing flips testMode off.
   if (_paused && e.key === 'Escape') {
-    const open = ['controlsModal', 'optionsModal'].find(id => $(id).style.display === 'flex');
+    const open = ['optionsModal'].find(id => $(id).style.display === 'flex');
     if (open) { closeModal(open); return; }
     resumeRace();
     return;
@@ -8249,6 +8165,10 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'ArrowRight') { panCameraTarget(-PAN_STEP, 0); e.preventDefault(); return; }
   const ea = editActionForKey(k);
   if (ea === 'cam_recenter') { resetCameraView(); return; }
+  if (state.tool === 'blocks') {      // les outils des anciens circuits ne s'invitent pas ici
+    if (e.key === 'Backspace') { e.preventDefault(); $('blocksUndo').click(); }
+    return;
+  }
   if (ea === 'tool_sculpt') setTool('sculpt');
   else if (ea === 'tool_paint') setTool('paint');
   else if (ea === 'tool_road') setTool('road');
@@ -8490,112 +8410,8 @@ $('flattenBtn').addEventListener('click', () => {
   if (roadPoints.length >= 2) rebuildRoad();
   if (objectInstances.length > 0) rebuildInstances();
 });
-$('resetBtn').addEventListener('click', () => {
-  showConfirm(
-    'Réinitialiser le terrain ?',
-    'Le terrain redeviendra plat, la route, les objets et les paramètres seront effacés. Action irréversible (Ctrl+Z annule).',
-    () => {
-      beginUndoTransaction();
-      startBlankCircuit();
-      commitUndoTransaction();
-    }
-  );
-});
-// ── Générateur intégré au panneau (onglet Créer) : taille → thème(s) → Générer.
-// Persistant : on peut ré-ouvrir l'onglet, changer la taille/les thèmes et
-// relancer en pleine construction. Le Dé = surprise (taille + thèmes au hasard).
-function bindPanelGenerator() {
-  const sizesRow = $('genSizes');
-  if (!sizesRow) return;
-  const themeStep = $('genThemeStep');
-  const goBtn = $('genGoBtn');
-  const diceBtn = $('genDiceBtn');
-  const f8Btn = $('figure8Btn');
-  const NATURE = Object.entries(TERRAIN_THEMES).filter(([k, t]) => !t.hidden && k !== 'karting').map(([k]) => k);
-  const sel = { size: null, themes: [] };
-  const maxThemes = () => sel.size === 300 ? 4 : sel.size === 150 ? 2 : 1;
-  const valid = () => {
-    if (sel.size === 80)  return true;
-    if (sel.size === 150) return sel.themes.length >= 1 && sel.themes.length <= 2;
-    if (sel.size === 300) return sel.themes.length >= 1 && sel.themes.length <= 4;
-    return false;
-  };
-  const refreshGo = () => { const ok = valid(); goBtn.disabled = !ok; if (f8Btn) f8Btn.disabled = !ok; };
-  function renderThemeStep() {
-    if (sel.size === 80) {
-      sel.themes = ['karting'];
-      themeStep.innerHTML = `<div class="rc-hint">2 · Thème : 🏁 Karting (circuit technique)</div>`;
-      refreshGo(); return;
-    }
-    const hint = sel.size === 300
-      ? '2 · Choisis 1 à 4 thèmes (ils se mélangent)'
-      : '2 · Choisis 1 ou 2 thèmes (ils se mélangent)';
-    const pills = NATURE.map(k => {
-      const t = TERRAIN_THEMES[k];
-      return `<button class="theme-emoji-pill${sel.themes.includes(k) ? ' active' : ''}" data-gentheme="${k}" title="${t.name}"><span class="te-emoji">${t.emoji}</span><span class="te-name">${t.name}</span></button>`;
-    }).join('');
-    themeStep.innerHTML = `<div class="rc-hint">${hint}</div><div class="theme-emoji-row">${pills}</div>`;
-    themeStep.querySelectorAll('[data-gentheme]').forEach(tb => tb.addEventListener('click', () => {
-      const k = tb.dataset.gentheme, i = sel.themes.indexOf(k);
-      if (i >= 0) sel.themes.splice(i, 1);
-      else { if (sel.themes.length >= maxThemes()) sel.themes.shift(); sel.themes.push(k); }
-      themeStep.querySelectorAll('[data-gentheme]').forEach(b => b.classList.toggle('active', sel.themes.includes(b.dataset.gentheme)));
-      refreshGo();
-    }));
-    refreshGo();
-  }
-  function selectSize(size) {
-    sel.size = size;
-    sel.themes = size === 80 ? ['karting'] : [];
-    sizesRow.querySelectorAll('[data-gensize]').forEach(b => b.classList.toggle('active', parseInt(b.dataset.gensize, 10) === size));
-    renderThemeStep();
-  }
-  sizesRow.querySelectorAll('[data-gensize]').forEach(sb =>
-    sb.addEventListener('click', () => selectSize(parseInt(sb.dataset.gensize, 10))));
-
-  const doGen = (size, themes, shape = 'loop') => {
-    const run = () => {
-      setTerrainSize(size);
-      state.themeMix = themes.slice();
-      state.terrainTheme = themes[0];
-      saveTerrainTheme(themes[0]);
-      generateRandomCircuit({ themes, shape });
-      // On RESTE sur l'onglet Créer après génération.
-    };
-    const title = shape === 'figure8' ? 'Générer un circuit en 8 ?' : 'Régénérer le circuit ?';
-    if (roadPoints.length === 0 && objectInstances.length === 0) run();
-    else showConfirm(title, 'Le circuit actuel sera remplacé. Tu pourras annuler avec Ctrl+Z.', run);
-  };
-  goBtn.addEventListener('click', () => { if (valid()) doGen(sel.size, sel.themes.slice(), 'loop'); });
-  // Circuit en 8 : EXACTEMENT comme Générer (même taille + thèmes choisis), juste
-  // une forme en 8. Gaté par valid() comme le bouton Générer.
-  if (f8Btn) f8Btn.addEventListener('click', () => { if (valid()) doGen(sel.size, sel.themes.slice(), 'figure8'); });
-  diceBtn.addEventListener('click', () => {
-    const size = [80, 150, 300][Math.floor(Math.random() * 3)];
-    let themes;
-    if (size === 80) themes = ['karting'];
-    else {
-      const need = size === 300 ? 4 : (1 + Math.floor(Math.random() * 2));
-      const pool = NATURE.slice();
-      for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
-      themes = pool.slice(0, need);
-    }
-    selectSize(size);
-    sel.themes = themes.slice();
-    themeStep.querySelectorAll('[data-gentheme]').forEach(b => b.classList.toggle('active', themes.includes(b.dataset.gentheme)));
-    refreshGo();
-    doGen(size, themes);
-  });
-}
-// Onglet par défaut au démarrage : Éditer (masque les panes Créer/Jouer/Circuit).
-// (bindPanelGenerator() est appelé plus bas, APRÈS la définition de TERRAIN_THEMES.)
+// Onglet par défaut au démarrage : Éditer.
 setPanelTab('edit');
-
-$('clearMapBtn') && $('clearMapBtn').addEventListener('click', () => {
-  const run = () => { beginUndoTransaction(); startBlankCircuit(); commitUndoTransaction(); markDirty(); flashBanner('MAP VIDÉE', '#f78166'); };
-  if (roadPoints.length === 0 && objectInstances.length === 0) run();
-  else showConfirm('Vider la map ?', 'Terrain, route et objets seront effacés. Tu pourras annuler avec Ctrl+Z.', run);
-});
 
 // ── Theme pills (extensible) — render from TERRAIN_THEMES object.
 // Click → save preference + update active state. Generation reads
@@ -10920,31 +10736,6 @@ function fmtDate(ms) {
   return date + ' ' + time;
 }
 
-// Empty-state du modal Course : génère un circuit aléatoire (taille + thèmes au
-// hasard, comme le bouton 🎲 du panneau Créer) puis enchaîne direct sur une course
-// IA — évite le cul-de-sac « va dans Construction » quand on n'a aucun circuit.
-function quickRandomRace() {
-  const NATURE = Object.entries(TERRAIN_THEMES)
-    .filter(([k, t]) => !t.hidden && k !== 'karting').map(([k]) => k);
-  const size = [80, 150, 300][Math.floor(Math.random() * 3)];
-  let themes;
-  if (size === 80) themes = ['karting'];
-  else {
-    const need = size === 300 ? 4 : (1 + Math.floor(Math.random() * 2));
-    const pool = NATURE.slice();
-    for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
-    themes = pool.slice(0, need);
-  }
-  setTerrainSize(size);
-  state.themeMix = themes.slice();
-  state.terrainTheme = themes[0];
-  saveTerrainTheme(themes[0]);
-  generateRandomCircuit({ themes, shape: 'loop' });
-  closeModal('circuitsModal');
-  hideStartScreen();
-  enterTestMode(state.aiCount || 3);
-}
-
 function renderCircuitsList() {
   const circuits = loadUnifiedCircuits();
   const list = $('circuitsList');
@@ -10953,20 +10744,17 @@ function renderCircuitsList() {
   const _acts = $('circuitsModalActions'); if (_acts) _acts.style.display = '';
 
   const titleEl = document.querySelector('#circuitsModal .modal-title');
-  if (titleEl) titleEl.textContent = '📂 Mes circuits';
+  if (titleEl) titleEl.textContent = 'Mes circuits';
   list.className = 'circuit-list grid';
 
   if (circuits.length === 0) {
     list.innerHTML = `
       <div class="circuit-empty circuit-empty-play">
-        <div class="circuit-empty-emoji">🏁</div>
         <div class="circuit-empty-title">Pas encore de circuit à toi</div>
-        <button class="btn-quick-race" id="mcCreateBtn">🧩 Créer mon premier circuit</button>
-        <button class="btn mc-random" id="quickRaceBtn">🎲 Course sur un circuit au hasard</button>
+        <button class="btn-quick-race" id="mcCreateBtn">Créer mon premier circuit</button>
       </div>
     `;
     $('mcCreateBtn').addEventListener('click', () => { closeModal('circuitsModal'); $('buildBlocksBtn').click(); });
-    $('quickRaceBtn').addEventListener('click', quickRandomRace);
     return;
   }
 
@@ -10987,20 +10775,18 @@ function renderCircuitsList() {
           </div>
         </div>
         <div class="circuit-card-actions">
-          <button class="btn-play" data-act="play">🏁 Jouer</button>
-          <button class="btn mc-edit" data-act="edit">🛠 Modifier</button>
+          <button class="btn-play" data-act="play">Jouer</button>
+          <button class="btn mc-edit" data-act="edit">Modifier</button>
         </div>
         <div class="mc-more">
-          <button class="btn-icon" data-act="rename">✏️ Renommer</button>
-          <button class="btn-icon" data-act="duplicate">📋 Dupliquer</button>
-          <button class="btn-icon" data-act="share">📤 Partager</button>
-          <button class="btn-icon" data-act="delete">🗑 Supprimer</button>
+          <button class="btn-icon" data-act="rename">Renommer</button>
+          <button class="btn-icon" data-act="duplicate">Dupliquer</button>
+          <button class="btn-icon" data-act="share">Partager</button>
+          <button class="btn-icon" data-act="delete">Supprimer</button>
         </div>
       </div>
     `;
   }).join('');
-
-  bindNewCircuitCard(list);
 
   list.querySelectorAll('[data-id]').forEach(el => {
     const id = el.dataset.id;
@@ -11138,10 +10924,18 @@ function openPreRace(id, retour = renderCircuitsList) {
       </div>
     </div>
     <div class="pr-panel">${todBandHTML()}${meteoBandHTML(false)}${raceOptsHTML()}</div>
-    <button class="pr-go" id="preraceGo"><span class="pr-go-flag"></span>🏁 GO — Lancer la course</button>
+    <button class="pr-go" id="preraceGo"><span class="pr-go-flag"></span>GO !</button>
   `;
   const back = $('preraceBack'); if (back) back.addEventListener('click', () => retour());
   const go = $('preraceGo'); if (go) go.addEventListener('click', () => playUnifiedCircuit(id));
+}
+
+// Circuit fait en blocs : la barre de blocs. Ancien circuit dessiné à la main :
+// les outils de retouche (il n'a pas de blocs à montrer).
+function outilDuCircuit() {
+  builder.origin = null; builder.msg = '';
+  if (state.pieces && state.pieces.length) setTool('blocks');
+  else if (state.tool === 'blocks') setTool('sculpt');
 }
 
 // Open a circuit in the editor (build mode)
@@ -11152,10 +10946,7 @@ async function editUnifiedCircuit(id) {
   closeModal('circuitsModal');
   hideStartScreen();
   setPanelTab('edit');
-  // Circuit fait en blocs : on retrouve la barre de blocs.
-  builder.origin = null; builder.msg = ''; builder.advanced = false;
-  if (state.pieces && state.pieces.length) setTool('blocks');
-  else if (state.tool === 'blocks') setTool('sculpt');
+  outilDuCircuit();
   selfHealThumbnail(id);
 }
 
@@ -11208,166 +10999,6 @@ async function duplicateUnifiedCircuit(id) {
   }
   renderCircuitsList();
   updateCircuitsBadge();
-}
-
-function newCircuitCardHTML(mode) {
-  // Carte « aléatoire » : flux en 2 temps → on choisit d'abord la TAILLE, qui
-  // détermine les thèmes possibles, puis on choisit le(s) thème(s) qui se
-  // mélangent. Le Dé = surprise totale (taille + thèmes au hasard, lance direct).
-  //   • Petit  → Karting (thème unique)
-  //   • Moyen  → 1 ou 2 thèmes mélangés (parmi les biomes nature)
-  //   • Grand  → 4 thèmes mélangés (parmi les biomes nature)
-  const goLabel = mode === 'play' ? 'Lancer la course' : 'Générer';
-  const randomName = mode === 'play' ? 'Course rapide aléatoire' : 'Circuit aléatoire';
-  const randomCard = `
-    <div class="circuit-item random-card" data-rc-card>
-      <div class="circuit-item-thumb random-thumb">🎲</div>
-      <div class="circuit-item-info">
-        <div class="circuit-item-name">${randomName}</div>
-        <div class="size-label">1 · Taille du circuit</div>
-        <div class="size-pills" data-rc-sizes>
-          <button class="size-pill" data-size="80">Petit</button>
-          <button class="size-pill" data-size="150">Moyen</button>
-          <button class="size-pill" data-size="300">Grand</button>
-        </div>
-        <div class="rc-theme-step" data-rc-themestep></div>
-        <div class="rc-actions">
-          <button class="rc-dice" data-rc-dice title="Taille + thème(s) au hasard, puis c'est parti">🎲 Au hasard</button>
-          <button class="rc-go" data-rc-go disabled>▶ ${goLabel}</button>
-        </div>
-      </div>
-    </div>
-  `;
-  if (mode === 'play') return randomCard;
-  return `
-    <div class="circuit-item new-card">
-      <div class="circuit-item-thumb new-thumb">🆕</div>
-      <div class="circuit-item-info">
-        <div class="circuit-item-name">Nouveau circuit vierge</div>
-        <div class="size-label">Taille du circuit</div>
-        <div class="size-pills">
-          <button class="size-pill" data-newcircuit="80">Petit</button>
-          <button class="size-pill" data-newcircuit="150">Moyen</button>
-          <button class="size-pill" data-newcircuit="300">Grand</button>
-        </div>
-      </div>
-    </div>
-    ${randomCard}
-  `;
-}
-
-function bindNewCircuitCard(list) {
-  const fromPlayMode = state.circuitsListMode === 'play';
-  // Biomes « nature » sélectionnables pour Moyen/Grand (tout sauf Karting + cachés).
-  const NATURE = Object.entries(TERRAIN_THEMES)
-    .filter(([k, t]) => !t.hidden && k !== 'karting').map(([k]) => k);
-
-  // Lance la génération avec une taille + un mélange de thèmes, puis ferme le modal.
-  const launch = (size, themes) => {
-    setTerrainSize(size);
-    state.themeMix = themes.slice();
-    state.terrainTheme = themes[0];
-    saveTerrainTheme(themes[0]);
-    generateRandomCircuit({ themes });
-    closeModal('circuitsModal');
-    hideStartScreen();
-    if (fromPlayMode) {
-      state.playMode = true;
-      setTimeout(() => enterTestMode(state.aiCount || 3), 50);
-    }
-  };
-  // ── Carte « Nouveau vierge » : la taille génère directement un terrain vide ──
-  list.querySelectorAll('[data-newcircuit]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      startBlankCircuit(parseInt(btn.dataset.newcircuit, 10) || 80);
-      closeModal('circuitsModal');
-      hideStartScreen();
-    });
-  });
-
-  // ── Cartes « aléatoire » : taille → thème(s) → Générer, ou Dé (surprise) ──
-  list.querySelectorAll('[data-rc-card]').forEach(card => {
-    const sel = { size: null, themes: [] };
-    const sizesRow  = card.querySelector('[data-rc-sizes]');
-    const themeStep = card.querySelector('[data-rc-themestep]');
-    const goBtn     = card.querySelector('[data-rc-go]');
-    const diceBtn   = card.querySelector('[data-rc-dice]');
-
-    const maxThemes = () => sel.size === 300 ? 4 : sel.size === 150 ? 2 : 1;
-    const valid = () => {
-      if (sel.size === 80)  return true;                       // Karting auto
-      if (sel.size === 150) return sel.themes.length >= 1 && sel.themes.length <= 2;
-      if (sel.size === 300) return sel.themes.length >= 1 && sel.themes.length <= 4;
-      return false;
-    };
-    const refreshGo = () => { goBtn.disabled = !valid(); };
-
-    function renderThemeStep() {
-      if (sel.size === 80) {
-        sel.themes = ['karting'];
-        themeStep.innerHTML = `<div class="rc-hint">2 · Thème : 🏁 Karting (circuit technique)</div>`;
-        refreshGo();
-        return;
-      }
-      const hint = sel.size === 300
-        ? '2 · Choisis 1 à 4 thèmes (ils se mélangent sur la carte)'
-        : '2 · Choisis 1 ou 2 thèmes (ils se mélangent sur la carte)';
-      const pills = NATURE.map(k => {
-        const t = TERRAIN_THEMES[k];
-        return `<button class="theme-emoji-pill${sel.themes.includes(k) ? ' active' : ''}" data-rc-theme="${k}" title="${t.name}"><span class="te-emoji">${t.emoji}</span><span class="te-name">${t.name}</span></button>`;
-      }).join('');
-      themeStep.innerHTML = `<div class="rc-hint">${hint}</div><div class="theme-emoji-row">${pills}</div>`;
-      themeStep.querySelectorAll('[data-rc-theme]').forEach(tb => {
-        tb.addEventListener('click', (e) => {
-          e.stopPropagation();
-          const k = tb.dataset.rcTheme;
-          const idx = sel.themes.indexOf(k);
-          if (idx >= 0) sel.themes.splice(idx, 1);
-          else {
-            if (sel.themes.length >= maxThemes()) sel.themes.shift();  // FIFO au-delà du max
-            sel.themes.push(k);
-          }
-          themeStep.querySelectorAll('[data-rc-theme]').forEach(b =>
-            b.classList.toggle('active', sel.themes.includes(b.dataset.rcTheme)));
-          refreshGo();
-        });
-      });
-      refreshGo();
-    }
-
-    sizesRow.querySelectorAll('[data-size]').forEach(sb => {
-      sb.addEventListener('click', (e) => {
-        e.stopPropagation();
-        sel.size = parseInt(sb.dataset.size, 10);
-        sel.themes = sel.size === 80 ? ['karting'] : [];
-        sizesRow.querySelectorAll('[data-size]').forEach(b => b.classList.toggle('active', b === sb));
-        renderThemeStep();
-      });
-    });
-
-    goBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (valid()) launch(sel.size, sel.themes.slice());
-    });
-
-    // Dé : taille au hasard + thème(s) au hasard cohérents avec la taille, go direct.
-    diceBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const size = [80, 150, 300][Math.floor(Math.random() * 3)];
-      let themes;
-      if (size === 80) themes = ['karting'];
-      else {
-        const need = size === 300 ? 4 : (1 + Math.floor(Math.random() * 2));
-        const pool = NATURE.slice();
-        for (let i = pool.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1));
-          [pool[i], pool[j]] = [pool[j], pool[i]];
-        }
-        themes = pool.slice(0, need);
-      }
-      launch(size, themes);
-    });
-  });
 }
 
 // Reset the editor to a fully blank state: empty terrain (grass), no road,
@@ -11563,7 +11194,6 @@ function saveTerrainTheme(k) {
 state.terrainTheme = loadTerrainTheme();
 state.themeMix = [state.terrainTheme];
 renderThemePills();
-bindPanelGenerator();   // construit l'onglet Créer (a besoin de TERRAIN_THEMES)
 
 // ────────── PROCEDURAL NOISE (value-noise + fBm) ──────────
 // Bruit fractal seedé qui pilote le micro-relief naturel des terrains.
@@ -12430,9 +12060,10 @@ function updateBackdrop() {
   _clouds.position.set(camera.position.x, 0, camera.position.z);
   _clouds.rotation.y = performance.now() * 0.0000025;
 }
-function tintBackdrop(p) {
+function tintBackdrop(p, teinte) {
   const day = Math.min(1, p.sun.intensity / 2);
   _cloudMat.emissive.setHex(p.sky.horizon);
+  _cloudMat.color.set(0xffffff); if (teinte) { _cloudMat.emissive.copy(teinte); _cloudMat.color.copy(teinte); }
   _cloudMat.emissiveIntensity = 0.12 + 0.28 * day;
 }
 
@@ -12777,6 +12408,8 @@ const THEME_TINT = { classique: '#4f9a43', foret: '#2f7a4a', cote: '#3c97a8', de
 function circuitArt(c) {
   return c.tod === 'nuit' ? 'nuit' : (['desert', 'cote', 'alpin'].includes(c.theme) ? c.theme : 'accueil');
 }
+// Affiche d'un circuit : photo prise dans le jeu, avec son décor et sa météo (docs/outils/photo-accueil.mjs).
+function affiche(id, taille = '') { return `img/c/${id}${RENDU ? '-r' : ''}${taille}.webp`; }
 // Pastille météo des cartes : celle du circuit, ou celle choisie au-dessus.
 function syncCampaignMeteo() {
   document.querySelectorAll('.camp-meteo').forEach(e => { const m = METEO[state.meteoChoisie || e.dataset.m]; e.textContent = m.emoji; e.title = m.nom; });
@@ -12791,8 +12424,8 @@ function openCampaign() {
   $('campaignList').innerHTML = CAMPAIGN.map((c, i) => {
     const locked = i >= open;
     const rec = campaignBest(c), medal = rec && rec.medal;
-    return `<button class="camp-card${locked ? ' locked' : ''}" data-camp="${c.id}" ${locked ? 'disabled' : ''} style="--tint:${THEME_TINT[c.theme]};--art:url(img/mini-${circuitArt(c)}.webp)">
-      <span class="camp-map">${trackSVG(campaignTrack(c).pts)}<span class="camp-num">${i + 1}</span>${RENDU ? `<span class="camp-meteo" data-m="${c.meteo || 'sec'}"></span>` : ''}</span>
+    return `<button class="camp-card${locked ? ' locked' : ''}" data-camp="${c.id}" ${locked ? 'disabled' : ''} style="--tint:${THEME_TINT[c.theme]};--art:url(${affiche(c.id, '-mini')})">
+      <span class="camp-map">${trackSVG(campaignTrack(c).pts)}<span class="camp-num">${i + 1}</span><span class="camp-meteo" data-m="${c.meteo || 'sec'}"></span></span>
       <span class="camp-name">${c.name}</span>
       <span class="camp-info">${locked ? '🔒 Encore ' + (i + 1 - open) + ' médaille' + (i + 1 - open > 1 ? 's' : '')
         : rec ? (medal ? `<span class="medal-dot medal-${medal}"></span>${MEDAL_NAME[medal]} · ` : '') + fmtTime(rec.ms) + (rec.meteo !== 'sec' ? ' ' + METEO[rec.meteo].emoji : '') : 'À découvrir'}</span>
@@ -12850,8 +12483,9 @@ function playCampaign(id) {
   closeModal('campaignModal');
   $('raceEndModal').style.display = 'none';
   $('loadVeil').style.display = 'flex';
-  { const m = METEO[METEO_FORCEE || state.meteoChoisie || c.meteo || 'sec']; $('loadVeilName').textContent = c.name + (RENDU ? ' ' + m.emoji : ''); }
-  $('loadVeil').style.backgroundImage = `url(img/${circuitArt(c)}.webp)`;
+  { const m = METEO[METEO_FORCEE || state.meteoChoisie || c.meteo || 'sec']; $('loadVeilName').textContent = c.name + ' ' + m.emoji; }
+  const temps = METEO_FORCEE || state.meteoChoisie || c.meteo || 'sec';       // météo changée avant de partir : l'image d'un circuit qui a ce temps-là
+  $('loadVeil').style.backgroundImage = `url(${affiche(((c.meteo || 'sec') === temps ? c : CAMPAIGN.find(x => (x.meteo || 'sec') === temps) || c).id)})`;
   // Laisse l'écran de chargement s'afficher avant le calcul du décor.
   setTimeout(() => {
     try {
@@ -12877,7 +12511,7 @@ function syncCampaignResult() {
 }
 
 // ────────── ÉDITEUR EN BLOCS ──────────
-const builder = { origin: null, msg: '', advanced: false };
+const builder = { origin: null, msg: '' };
 const _ghostArrow = new THREE.Mesh(
   new THREE.ConeGeometry(1.6, 4, 4).rotateX(Math.PI / 2),
   new THREE.MeshBasicMaterial({ color: 0xffd23a })
@@ -13072,9 +12706,9 @@ function syncBuilder() {
   if (!_builderReady) return;
   const box = $('blocksStatus');
   if (!box) return;
-  const simple = state.tool === 'blocks' && state.uiTab === 'edit' && !builder.advanced;
+  const simple = state.tool === 'blocks' && state.uiTab === 'edit';
   $('panel').classList.toggle('simple', simple);
-  $('blocksAdvanced').textContent = builder.advanced ? '🧩 Vue simple' : '⚙ Avancé';
+  document.body.classList.toggle('blocs', simple);
   const n = state.pieces ? state.pieces.length : 0;
   const len = roadPoints.length > 1 ? Math.round(trackLength(roadPoints, state.roadClosed)) : 0;
   box.textContent = builder.msg || (n ? n + (n > 1 ? ' blocs · ' : ' bloc · ') + len + ' m' + (state.roadClosed ? ' · boucle fermée' : '') : 'Clique un bloc pour commencer.');
@@ -13123,11 +12757,11 @@ const PIECE_PATHS = {
     if (b && e.pointerType === 'mouse' && !b.disabled) builderPreview(b.dataset.piece);
   });
   grid.addEventListener('pointerleave', () => builderPreview(null));
+  document.querySelectorAll('[data-dessin]').forEach(el => { el.innerHTML = el.dataset.dessin.split(' ').map(k => `<svg viewBox="0 0 32 32"><path d="${PIECE_PATHS[k]}"/></svg>`).join(''); });
   $('blocksUndo').addEventListener('click', () => { builderUndo(); buildFollow(); });
   $('blocksClose').addEventListener('click', builderClose);
   $('blocksTest').addEventListener('click', builderTest);
   $('blocksSave').addEventListener('click', builderSave);
-  $('blocksAdvanced').addEventListener('click', () => { builder.advanced = !builder.advanced; syncBuilder(); });
   $('blocksQuit').addEventListener('click', quitEditor);
   $('blocksThemes').innerHTML = Object.entries(TERRAIN_THEMES).filter(([k, t]) => !t.hidden && k !== 'karting')
     .map(([k, t]) => `<button class="bb-theme" data-dress="${k}" style="--art:url(img/mini-${circuitArt({ theme: k })}.webp);--tint:${THEME_TINT[k] || '#4f9a43'}"><span>${t.emoji} ${t.name}</span></button>`).join('');
@@ -13135,7 +12769,7 @@ const PIECE_PATHS = {
   $('buildBlocksBtn').addEventListener('click', () => {
     closeModal('buildChoiceModal');
     startBlankCircuit(CAMPAIGN_SIZE);
-    builder.origin = null; builder.msg = ''; builder.advanced = false;
+    builder.origin = null; builder.msg = '';
     hideStartScreen();
     setPanelTab('edit');
     setTool('blocks');
@@ -13211,7 +12845,7 @@ if (autopilot.on) window.vue = (id, f, back, up, side = 0) => {
 // tout ce qui s'y trouve (de 0,25 à 3 m de haut), puis mesure les bots sur un tour.
 if (autopilot.on) window.surLaRoute = (id) => {
   loadCampaignCircuit(CAMPAIGN.find(x => x.id === id)); state.playMode = true; enterTestMode(3); scene.updateMatrixWorld(true);
-  const skip = new Set([car.group, ghost.group, _particles, _puffs, terrain, roadMesh, backdrop, ...aiState.cars.map(a => a.group)]), list = [], out = {}, N = splineSamples.length, hw = state.roadWidth / 2 - 0.15;
+  const skip = new Set([car.group, ghost.group, _particles, terrain, roadMesh, backdrop, ...aiState.cars.map(a => a.group)]), list = [], out = {}, N = splineSamples.length, hw = state.roadWidth / 2 - 0.15;
   scene.traverse(o => { if (!o.isMesh || !o.visible || !o.geometry.attributes.position) return; for (let q = o; q; q = q.parent) if (skip.has(q) || !q.visible) return; list.push(o); });
   const rc = new THREE.Raycaster(), dir = new THREE.Vector3(), from = new THREE.Vector3(); rc.camera = camera;
   const mats = new Map(list.map(o => [o, o.material])); 
@@ -13382,7 +13016,6 @@ function quitEditor() {
     'Retourner à l\'accueil ?',
     'Tu vas quitter l\'éditeur. Si tu n\'as pas sauvegardé ton travail, il sera perdu.',
     () => {
-      if (typeof endGuide === 'function') endGuide();
       $('panel').style.display = 'none';
       $('startScreen').style.display = 'flex';
       state.currentCircuitId = null;
@@ -13497,7 +13130,7 @@ document.querySelectorAll('[data-start]').forEach(b => {
     } else if (action === 'campaign') {
       openCampaign();
     } else if (action === 'build') {
-      // Construction : on propose deux choix clairs (Nouvelle map / Ouvrir).
+      // Nouveau circuit ou reprise d'un circuit.
       openModal('buildChoiceModal');
     } else if (action === 'garage') {
       openGarage();
@@ -13507,14 +13140,6 @@ document.querySelectorAll('[data-start]').forEach(b => {
 $('startHelpBtn').addEventListener('click', () => openModal('helpModal'));
 $('helpBtn').addEventListener('click', () => openModal('helpModal'));
 
-// ── Construction : « Nouvelle map » (terrain vide direct) / « Ouvrir un circuit » ──
-$('buildNewBtn') && $('buildNewBtn').addEventListener('click', () => {
-  closeModal('buildChoiceModal');
-  startBlankCircuit();          // terrain vide, prêt à éditer/générer
-  if (state.tool === 'blocks') setTool('sculpt');
-  hideStartScreen();
-  setPanelTab('create');        // on arrive sur l'onglet Créer (génère ou commence à sculpter)
-});
 $('buildOpenBtn') && $('buildOpenBtn').addEventListener('click', () => {
   closeModal('buildChoiceModal');
   state.circuitsListMode = 'edit';
@@ -13528,6 +13153,10 @@ function openOptionsModal() {
   try { syncCircuitStylePills(); } catch (_) {}
   openModal('optionsModal');
 }
+document.querySelectorAll('[data-aide-tab]').forEach(t => t.addEventListener('click', () => {
+  document.querySelectorAll('[data-aide-tab]').forEach(x => x.classList.toggle('active', x === t));
+  document.querySelectorAll('[data-aide-page]').forEach(x => { x.hidden = x.dataset.aidePage !== t.dataset.aideTab; });
+}));
 document.querySelectorAll('[data-opt-tab]').forEach(t => t.addEventListener('click', () => {
   document.querySelectorAll('[data-opt-tab]').forEach(x => x.classList.toggle('active', x === t));
   document.querySelectorAll('[data-opt-page]').forEach(x => { x.hidden = x.dataset.optPage !== t.dataset.optTab; });
@@ -13780,7 +13409,7 @@ function updateSaveButtonsEnabled() {
   // Update primary button label depending on mode
   const primaryBtn = $('saveBrowserBtn');
   if (primaryBtn) {
-    primaryBtn.textContent = isDiskMode() ? '📁 Sauver dans le dossier' : '📌 Sauver ici';
+    primaryBtn.textContent = isDiskMode() ? 'Enregistrer dans le dossier' : 'Enregistrer';
   }
 }
 $('saveName').addEventListener('input', () => {
@@ -13864,7 +13493,7 @@ $('fileInput').addEventListener('change', async (e) => {
       const circuits = loadStoredCircuits();
       const conflict = circuits.some(c => c.name === baseName);
       closeModal('circuitsModal');
-      hideStartScreen();
+      hideStartScreen(); outilDuCircuit();
       // Imported circuit is a brand new entry — no currentCircuitId yet.
       state.currentCircuitId = null;
       if (conflict) {
@@ -13916,7 +13545,7 @@ updateCircuitsBadge();
     () => {
       // Restore the autosave
       if (applySaveData(auto.data)) {
-        hideStartScreen();
+        hideStartScreen(); outilDuCircuit();
         flashBanner('BROUILLON RESTAURÉ', '#58a6ff');
       }
     }
@@ -14335,10 +13964,9 @@ function raceOptsHTML() {
     <div class="race-opt"><span class="race-opt-label">🚧 Barrières</span><div class="pill-row"><button class="pill${barOn}" data-barriers="1">${state.barriersEnabled ? '🚧 Activées' : 'Désactivées'}</button></div></div>
   </div>`;
 }
-// ── Météo (style Réaliste) : celle du circuit, ou choisie avant de lancer ; jamais pendant la course ──
+// ── Météo : celle du circuit, ou choisie avant de lancer ; jamais pendant la course ──
 state.meteoChoisie = null;                                   // null = celle du circuit
 function meteoBandHTML(duCircuit) {
-  if (!RENDU) return '';
   const pill = (k, t) => `<button type="button" class="pill${(state.meteoChoisie || (duCircuit ? '' : 'sec')) === k ? ' active' : ''}" data-meteo="${k}">${t}</button>`;
   return `<div class="meteo-choix"><span class="meteo-titre">Météo</span>${duCircuit ? pill('', 'Celle du circuit') : ''}${Object.entries(METEO).map(([k, m]) => pill(k, m.emoji + ' ' + m.nom)).join('')}</div>`;
 }
@@ -14547,8 +14175,9 @@ let _appVisible = false; // #app démarre caché (CSS) → révélé hors accuei
 let _dtAvg = 1 / 60;
 const _phares = { pos: new THREE.Vector3(), dir: new THREE.Vector3(), force: 0 };
 function dessinerScene(dt) {
-  if (!RENDU) { renderer.render(scene, camera); return; }
-  _eclair = _paused ? _eclair * 0.9 : METEO_FX.maj(camera, dt, GameAudio.tonnerre);
+  _particleMat.uniforms.uScale.value = renderer.domElement.height * (RENDU ? 1.32 : 0.95);      // même taille de fumée sur tous les écrans
+  if (METEO_FX) _eclair = _paused ? _eclair * 0.9 : METEO_FX.maj(camera, dt, GameAudio.tonnerre);
+  if (!RENDU) { renderer.toneMappingExposure = _expo * (1 + 1.2 * _eclair); renderer.render(scene, camera); return; }
   const fx = Math.sin(car.heading), fz = Math.cos(car.heading);
   _phares.force = state.testMode ? _todHeadlights : 0;
   _phares.pos.set(car.position.x + fx * 1.6, car.position.y + 0.7, car.position.z + fz * 1.6); _phares.dir.set(fx, -0.06, fz).normalize();
@@ -14726,81 +14355,6 @@ let syncCircuitStylePills = function () {};
 
 // Initial context: app starts on the home screen, so hide the shortcuts UI
 setShortcutsContext('home');
-
-// ╔════════════════════════════════════════════════════════════════════════╗
-// ║ ZONE: TUTORIEL GUIDÉ (coach-marks dans l'éditeur)                        ║
-// ║ Surligne un élément (spotlight), explique, laisse essayer, puis Suivant. ║
-// ╚══════════════════════════════════════════════════════════════════════════╝
-const GUIDE_STEPS = [
-  { center: true, title: 'Bienvenue 👋', text: "On va construire un circuit ensemble, étape par étape. À chaque étape tu peux essayer, puis clique « Suivant »." },
-  { tab: 'create', sel: '#genSizes', title: '1 · La taille du terrain', text: "Onglet 🎲 Créer. Choisis la taille : Petit (karting) → Grand (grand circuit). Essaie d'en cliquer une." },
-  { tab: 'create', sel: '#genDiceBtn', title: '2 · Génère un circuit', text: "Le plus rapide : clique 🎲 Au hasard. Un circuit complet (terrain + route + décor) apparaît en 2 s. Vas-y !" },
-  { tab: 'edit', sel: '[data-pane="edit"] .tool-grid', title: '3 · Tes 4 outils', text: "Onglet ✏️ Éditer. ⛰️ Sculpt = relief, 🎨 Peint = surfaces, 🛣 Route = tracé, 🌳 Objet = décor." },
-  { tab: 'edit', sel: '[data-pane="edit"] [data-tool="road"]', title: '4 · La route', text: "Clique 🛣 Route. Clic gauche pose des points reliés en courbe. Clique un point pour le déplacer/supprimer. ⭕ Boucler ferme le circuit." },
-  { tab: 'edit', sel: '[data-pane="edit"] [data-tool="sculpt"]', title: '5 · Le relief', text: "⛰️ Sculpt : clic gauche monte le terrain, clic droit l'abaisse. Crée collines et vallées le long de la piste." },
-  { tab: 'play', sel: '#testBtn', title: '6 · Teste ton circuit', text: "Onglet 🏁 Jouer : « 🚗 Tester » pour un essai libre. La course contre l'IA (avec chrono, tours, sens…) se lance depuis 🏁 Course sur l'accueil." },
-  { tab: 'circuit', sel: '[data-pane="circuit"]', title: '7 · Sauvegarde', text: "Onglet 💾 Circuit → Sauver. Ton circuit apparaîtra alors dans Course, prêt à rejouer !" },
-  { center: true, last: true, title: 'À toi de jouer 🏁', text: "Tu as l'essentiel ! Rappel : un circuit aléatoire est 100% modifiable. Amuse-toi à créer le tien." },
-];
-let _guideIdx = -1;
-function _guidePlace(step) {
-  const tip = $('guideTip'), hole = $('guideHole');
-  $('gtStep').textContent = 'Étape ' + (_guideIdx + 1) + ' / ' + GUIDE_STEPS.length;
-  $('gtTitle').textContent = step.title;
-  $('gtText').textContent = step.text;
-  $('gtPrev').style.visibility = _guideIdx > 0 ? 'visible' : 'hidden';
-  $('gtNext').textContent = step.last ? 'Terminer ✓' : 'Suivant →';
-  tip.style.display = 'block';
-  const target = (step.sel && !step.center) ? document.querySelector(step.sel) : null;
-  if (target) {
-    const r = target.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) { _guideCenter(tip, hole); return; }
-    const pad = 8;
-    hole.style.display = 'block';
-    hole.style.left = (r.left - pad) + 'px'; hole.style.top = (r.top - pad) + 'px';
-    hole.style.width = (r.width + pad * 2) + 'px'; hole.style.height = (r.height + pad * 2) + 'px';
-    tip.style.transform = 'none';
-    const tw = tip.offsetWidth || 300, th = tip.offsetHeight || 170;
-    let left = r.right + 16;
-    if (left + tw > window.innerWidth - 12) left = r.left - tw - 16;
-    if (left < 12) left = 12;
-    let top = Math.max(12, Math.min(r.top, window.innerHeight - 12 - th));
-    tip.style.left = left + 'px'; tip.style.top = top + 'px';
-  } else {
-    _guideCenter(tip, hole);
-  }
-}
-function _guideCenter(tip, hole) {
-  hole.style.display = 'none';
-  tip.style.left = '50%'; tip.style.top = '50%'; tip.style.transform = 'translate(-50%,-50%)';
-}
-function guideGoTo(i) {
-  if (i < 0) i = 0;
-  if (i >= GUIDE_STEPS.length) { endGuide(); return; }
-  _guideIdx = i;
-  const step = GUIDE_STEPS[i];
-  if (step.tab) { try { setPanelTab(step.tab); } catch (e) {} }
-  setTimeout(() => _guidePlace(step), step.tab ? 70 : 0);
-}
-function guideNext() { guideGoTo(_guideIdx + 1); }
-function guidePrev() { guideGoTo(_guideIdx - 1); }
-function startGuide() { _guideIdx = -1; guideGoTo(0); }
-function endGuide() { _guideIdx = -1; $('guideHole').style.display = 'none'; $('guideTip').style.display = 'none'; }
-function launchGuide() {
-  closeModal('helpModal'); closeModal('buildChoiceModal');
-  // L'accueil masque le panneau mais #panel reste display:block → on teste plutôt
-  // la visibilité de l'écran d'accueil pour savoir s'il faut entrer dans l'éditeur.
-  const onHome = getComputedStyle($('startScreen')).display !== 'none';
-  if (onHome) { try { startBlankCircuit(); } catch (e) {} hideStartScreen(); }
-  builder.advanced = true;      // le tutoriel montre le panneau complet
-  setPanelTab('create');
-  setTimeout(startGuide, 130);
-}
-$('gtNext').addEventListener('click', guideNext);
-$('gtPrev').addEventListener('click', guidePrev);
-$('gtSkip').addEventListener('click', endGuide);
-if ($('buildGuideBtn')) $('buildGuideBtn').addEventListener('click', launchGuide);
-window.addEventListener('resize', () => { if (_guideIdx >= 0) _guidePlace(GUIDE_STEPS[_guideIdx]); });
 
 tick();
 

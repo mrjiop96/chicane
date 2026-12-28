@@ -1,4 +1,4 @@
-// Météo du rendu « Réaliste » : pluie, orage, neige, brouillard, tempête de sable.
+// Météo des courses (les deux styles) : pluie, orage, neige, brouillard, tempête de sable.
 // La conduite change aussi (seul ou contre les bots) ; jamais mieux que par temps sec, donc les médailles restent honnêtes.
 // cote : tenue en virage ; gaz, frein, vmax ; mou : lenteur de réponse du volant ; glisse : l'arrière qui part ; rafale : vent de côté (m/s)
 export const ROUTE_SECHE = { cote: 1, gaz: 1, frein: 1, vmax: 1, mou: 1, glisse: 0, rafale: 0 };
@@ -47,7 +47,9 @@ export function creerMeteo(scene) {
         gl_Position = projectionMatrix * viewMatrix * vec4(uCam + p + ax * (position.y - 0.5) + co * position.x * larg, 1.0);
       }`,
     fragmentShader: `uniform vec3 uC; uniform float uA; varying vec2 vQ; varying float vF;
-      void main() { float a = (1.0 - vQ.x * vQ.x) * smoothstep(0.0, 0.35, vQ.y) * smoothstep(1.0, 0.65, vQ.y) * vF * uA; if (a < 0.004) discard; gl_FragColor = vec4(uC, a); }` });
+      void main() { float a = (1.0 - vQ.x * vQ.x) * smoothstep(0.0, 0.35, vQ.y) * smoothstep(1.0, 0.65, vQ.y) * vF * uA; if (a < 0.004) discard; gl_FragColor = vec4(uC, a);
+        #include <colorspace_fragment>
+      }` });
   const grains = new THREE.Mesh(g, m); grains.frustumCulled = false; grains.renderOrder = 20; grains.visible = false; scene.add(grains);
 
   // Éclair : ruban lumineux tracé au hasard, loin derrière le décor.
