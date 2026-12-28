@@ -57,7 +57,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Pleine Courbe — jeu de course et créateur de circuits</title>
+<title>Chicane — jeu de course et créateur de circuits</title>
   <!-- Diffusion web (itch.io / portails) : favicon + carte de partage. En desktop
        (Tauri) ces balises sont inoffensives ; sans elles le navigateur réclame
        /favicon.ico et journalise un 404. -->
@@ -65,7 +65,7 @@
   <link rel="icon" href="favicon.png" type="image/png">
   <meta name="description" content="Jeu de course avec éditeur de circuits : dessine ta piste, cours dessus, défie tes amis en multijoueur.">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Pleine Courbe — jeu de course et créateur de circuits">
+  <meta property="og:title" content="Chicane — jeu de course et créateur de circuits">
   <meta property="og:description" content="Dessine ta piste, cours dessus, défie tes amis en multijoueur.">
   <meta property="og:image" content="https://mrjiop96.github.io/pleine-courbe/img/partage.jpg">
   <meta name="twitter:card" content="summary_large_image">
@@ -78,8 +78,7 @@
       font-family: 'Segoe UI', system-ui, sans-serif;
       transition: opacity .45s ease; }
     #splash.hidden { opacity: 0; pointer-events: none; }
-    #splash .sl-logo { font-size: 64px; font-weight: 900; font-style: italic; letter-spacing: -.03em; color: #fff6e6; text-shadow: 0 4px 0 rgba(60,30,14,.4); }
-    #splash .sl-logo b { font-weight: inherit; }
+    #splash .sl-logo { width: min(480px, 78vw); height: auto; }
     #splash .sl-spin { width: 38px; height: 38px; border-radius: 50%;
       border: 4px solid rgba(255,246,230,.5); border-top-color: #d44d3e; animation: slspin .8s linear infinite; }
     #splash .sl-tip { font-size: 15px; font-weight: 600; color: #5b3a26; }
@@ -89,7 +88,7 @@
 </head>
 <body>
 <div id="splash">
-  <div class="sl-logo">Pleine <b>Courbe</b></div>
+  <img class="sl-logo" src="img/logo.svg" alt="Chicane">
   <div class="sl-spin"></div>
   <div class="sl-tip">Chargement…</div>
 </div>
@@ -523,7 +522,7 @@
 <!-- ────────── START SCREEN ────────── -->
 <div id="startScreen" class="start-screen">
   <div class="start-hero">
-    <h1>Pleine<br>Courbe</h1>
+    <h1><img src="img/logo.svg" alt="Chicane"></h1>
     <p class="start-tagline">Dessine ta piste. Prends-la à fond.</p>
     <p class="gpu-notice" id="gpuNotice" hidden>L’accélération graphique est coupée dans ton navigateur : le jeu va ramer. Active-la dans Paramètres › Système, puis relance-le.</p>
   </div>
@@ -559,8 +558,16 @@
       <span class="camp-count" id="campaignCount"></span>
       <button class="modal-x" data-close-modal="campaignModal" aria-label="Fermer">✕</button>
     </div>
-    <div class="modal-body">
+    <div class="opt-tabs camp-tabs">
+      <button class="opt-tab active" data-camp-tab="histoire">Mode Histoire</button>
+      <button class="opt-tab" data-camp-tab="miens">Mes circuits</button>
+    </div>
+    <div class="modal-body" data-camp-page="miens" hidden>
+      <div class="camp-grid" id="mesCircuitsList"></div>
+    </div>
+    <div class="modal-body" data-camp-page="histoire">
       <p class="camp-hint">Chaque médaille ouvre un circuit de plus. Flèches ou ZQSD pour rouler, Espace pour déraper : relâche au bon moment, ça donne un boost.</p>
+      <div id="campaignMeteo"></div>
       <div class="camp-grid" id="campaignList"></div>
     </div>
   </div>
@@ -917,6 +924,13 @@
 
       <section data-opt-page="image" hidden>
         <p class="opt-help">Si le jeu rame, choisis « Fluide » et enlève les ombres.</p>
+        <div class="form-label">Style du jeu</div>
+        <div class="pill-row" id="styleJeu">
+          <button class="pill" data-rendu="affiche">Affiche</button>
+          <button class="pill" data-rendu="realiste">Réaliste</button>
+        </div>
+        <p class="opt-help">« Réaliste » ajoute la météo et demande un ordinateur plus puissant.</p>
+        <button class="btn" id="styleJeuOk" hidden>Relancer le jeu avec ce style</button>
         <div class="form-label">Netteté</div>
         <div class="pill-row" id="qualityPixel">
           <button class="pill" data-px="1">Fluide</button>
@@ -1002,68 +1016,20 @@
 
 <!-- ────────── GARAGE MODAL (car skin picker) ────────── -->
 <div id="garageModal" class="modal-backdrop" style="display:none">
-  <div class="modal-card">
-    <div class="modal-head">
-      <div class="modal-title">🚗 Ma voiture</div>
-      <button id="garageReset" class="garage-reset-top" title="Remettre la voiture d'origine">↺ Réinitialiser</button>
-      <button class="modal-x" data-close-modal="garageModal">✕</button>
-    </div>
-    <div class="modal-body garage-body">
-      <div class="garage-preview-col">
-        <!-- Aperçu 3D live (collé à gauche, reste visible au scroll) -->
-        <canvas id="garagePreviewCanvas" class="garage-preview-canvas"></canvas>
-      </div>
-      <div class="garage-controls-col">
-      <div class="garage-intro">
-        Compose ta voiture : silhouette, couleur et accessoires. Tout est appliqué en direct et conservé pour les prochaines courses.
-      </div>
-
-      <div class="garage-tabs">
-        <button class="garage-tab active" data-gtab="silhouette">🚙 Silhouette</button>
-        <button class="garage-tab" data-gtab="paint">🎨 Couleur</button>
-        <button class="garage-tab" data-gtab="motif">✨ Motifs</button>
-        <button class="garage-tab" data-gtab="acc">🔧 Accessoires</button>
-      </div>
-
-      <div data-gpane="silhouette">
-        <div class="skin-grid" id="skinGrid">
-          <!-- Filled by renderSkinGrid() -->
-        </div>
-      </div>
-
-      <div data-gpane="paint" style="display:none">
-        <div id="garageLockedNote" class="garage-locked-note" style="display:none">
-          🔒 Véhicule à <b>livrée officielle</b> — couleur, accessoires et motifs ne sont pas modifiables.
-        </div>
-        <div class="garage-section-label" id="paintLabel">Couleur</div>
-        <div class="paint-grid" id="paintGrid">
-          <!-- Filled by renderGarage() -->
-        </div>
-      </div>
-
-      <div data-gpane="motif" style="display:none">
-        <div id="motifLockedNote" class="garage-locked-note" style="display:none">
-          🔒 Véhicule à <b>livrée officielle</b> — motifs non modifiables.
-        </div>
-        <div class="garage-section-label" id="motifLabel">Motifs <span style="text-transform:none;letter-spacing:0;color:var(--muted);font-weight:400">— cumulables</span></div>
-        <div class="motif-type-row" id="motifTypeRow">
-          <!-- Filled by renderGarage() : toggles -->
-        </div>
-        <div id="motifConfig">
-          <!-- Filled by renderGarage() : couleur/numéro par motif activé -->
-        </div>
-      </div>
-
-      <div data-gpane="acc" style="display:none">
-        <div id="accLockedNote" class="garage-locked-note" style="display:none">
-          🔒 Accessoires non disponibles pour ce véhicule.
-        </div>
-        <div class="acc-row" id="accRow">
-          <!-- Filled by renderGarage() -->
-        </div>
-      </div>
-      </div>
-    </div>
+  <canvas id="garagePreviewCanvas" title="Glisse pour tourner la voiture"></canvas>
+  <div class="gr-title"><h2>Ma voiture</h2><p id="garageName"></p></div>
+  <div class="gr-top">
+    <button data-g="random">Au hasard</button>
+    <button data-g="reset">Remettre d'origine</button>
+    <button class="gr-x" data-close-modal="garageModal" title="Fermer">✕</button>
+  </div>
+  <div class="gr-panel">
+    <div class="gr-tabs" id="garageTabs"></div>
+    <div class="gr-pane" id="garagePane"></div>
+  </div>
+  <div class="gr-bottom">
+    <div class="gr-cars" id="skinGrid"></div>
+    <button class="gr-ok" data-close-modal="garageModal">C'est bon</button>
   </div>
 </div>
 
@@ -1117,6 +1083,7 @@
   <button id="exitTestBtn" style="display:none">Quitter</button>
 
   <!-- Son : bouton + popover (activation / volume). Dans #testHUD → visibilité auto. -->
+  <!-- Météo (rendu Réaliste seulement) -->
   <button id="soundBtn" aria-label="Réglages du son">🔊</button>
   <div id="soundPop">
     <div class="sp-row">
