@@ -1,0 +1,1163 @@
+<!DOCTYPE html>
+<!--
+═══════════════════════════════════════════════════════════════════════════════
+  FICHIER CANONIQUE — terrain-editor.html
+  Version : v75   ·   Dernière session : 2026-06-12
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ Ceci est LE seul fichier de travail. Ne pas créer terrain-editor (vNN).  │
+  │ Avant toute grosse modif : copier l'état actuel dans backups/ avec un     │
+  │ nom DESCRIPTIF (pas un numéro), p. ex. backups/terrain-editor-pre-<x>.html│
+  │ Puis bumper la ligne « Version » ci-dessus + ajouter une entrée CHANGELOG.│
+  └─────────────────────────────────────────────────────────────────────────┘
+
+  CHANGELOG (du plus récent au plus ancien)
+  v75 — Audio Web Audio synthétisé : moteur à rapports (pseudo-RPM ∝ vitesse),
+        crissement de pneus en drift, bips de décompte. Réglage volume + on/off
+        persisté (bouton 🔊 du HUD course). Mieux : muet par défaut si coupé.
+  v74 — Multijoueur spectateur, garage + motifs/liveries, rétroviseur cockpit,
+        skidmarks (traces de pneus), 5 ambiances time-of-day (jour↔nuit),
+        tutoriel guidé, undo/redo. Mesh voiture complet (plus de boîte rouge).
+  v73 — Multijoueur PeerJS P2P (lien ?room=CODE). → backups/terrain-editor-v73.html
+  (versions antérieures : voir backups/)
+
+  RESTE AU BACKLOG : mini-map en course
+═══════════════════════════════════════════════════════════════════════════════
+  RÈGLES DE COHÉRENCE DU CODE — à respecter à chaque modification
+═══════════════════════════════════════════════════════════════════════════════
+  1. Regrouper le code par thématique. Chaque grand bloc est encadré par un
+     banner ASCII visible :
+        // ╔══════════════════════════════════════════════════════════════════╗
+        // ║ ZONE: <NOM>                                                      ║
+        // ╚══════════════════════════════════════════════════════════════════╝
+     Exemples existants : CAR STYLES, WATER, TERRAIN THEMES, GARAGE PREVIEW,
+     STORAGE, etc. Ne pas éparpiller des morceaux d'une même fonctionnalité
+     dans plusieurs endroits du fichier.
+
+  2. Une fonctionnalité = un endroit. État (state.xxx), constantes, UI HTML,
+     CSS, event listeners et fonctions liés doivent être co-localisés dans
+     leur zone, dans cet ordre logique : constantes → état → fonctions →
+     binding UI. Si quelque chose dépend de TERRAIN_THEMES, le placer APRÈS
+     la définition de TERRAIN_THEMES (les `const` ne sont pas hoistés).
+
+  3. Chaque zone doit être facile à trouver via grep. Le nom dans le banner
+     ZONE doit être unique et explicite. Si une zone risque de toucher à
+     d'autres parties sensibles (camera, route, storage, undo), ajouter un
+     bloc RISK MAP en haut du fichier ou en commentaire d'introduction.
+
+  4. À chaque ajout d'une nouvelle feature : créer la zone si elle n'existe
+     pas ; ne pas insérer du code dans une zone existante non liée.
+
+  5. Workflow technique : éditer dans /home/claude, valider avec
+     `node --check` sur le script extrait, puis publier dans
+     /mnt/user-data/outputs/. K.storage centralise toutes les clés
+     localStorage. $() / $$() sont les helpers DOM.
+═══════════════════════════════════════════════════════════════════════════════
+-->
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pleine Courbe — jeu de course et créateur de circuits</title>
+  <!-- Diffusion web (itch.io / portails) : favicon + carte de partage. En desktop
+       (Tauri) ces balises sont inoffensives ; sans elles le navigateur réclame
+       /favicon.ico et journalise un 404. -->
+  <link rel="icon" href="favicon.ico" sizes="any">
+  <link rel="icon" href="favicon.png" type="image/png">
+  <meta name="description" content="Jeu de course avec éditeur de circuits : dessine ta piste, cours dessus, défie tes amis en multijoueur.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Pleine Courbe — jeu de course et créateur de circuits">
+  <meta property="og:description" content="Dessine ta piste, cours dessus, défie tes amis en multijoueur.">
+  <meta property="og:image" content="https://mrjiop96.github.io/pleine-courbe/img/partage.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <!-- Splash : CSS inline pour s'afficher INSTANTANÉMENT, avant le chargement des
+       gros modules (three, game.js). Masque tout le temps de démarrage. -->
+  <style>
+    #splash { position: fixed; inset: 0; z-index: 99999; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 22px; color: #e6edf3;
+      background: linear-gradient(#7fb6d6, #fcdcb4 72%, #9ab05b 72.2%);
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      transition: opacity .45s ease; }
+    #splash.hidden { opacity: 0; pointer-events: none; }
+    #splash .sl-logo { font-size: 64px; font-weight: 900; font-style: italic; letter-spacing: -.03em; color: #fff6e6; text-shadow: 0 4px 0 rgba(60,30,14,.4); }
+    #splash .sl-logo b { font-weight: inherit; }
+    #splash .sl-spin { width: 38px; height: 38px; border-radius: 50%;
+      border: 4px solid rgba(255,246,230,.5); border-top-color: #d44d3e; animation: slspin .8s linear infinite; }
+    #splash .sl-tip { font-size: 15px; font-weight: 600; color: #5b3a26; }
+    @keyframes slspin { to { transform: rotate(360deg); } }
+  </style>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="splash">
+  <div class="sl-logo">Pleine <b>Courbe</b></div>
+  <div class="sl-spin"></div>
+  <div class="sl-tip">Chargement…</div>
+</div>
+<div id="app"></div>
+
+<!-- Top-center indicator when camera-pan mode is toggled on -->
+<div id="cameraModeIndicator" style="display:none">
+  <span>📷 Mode caméra</span>
+  <span style="opacity:0.85">·</span>
+  <span><b>Clic G ou D</b> + glisser = déplacer</span>
+  <span style="opacity:0.85">·</span>
+  <span><kbd>Shift</kbd> pour quitter</span>
+</div>
+
+<div id="panel">
+  <div id="panelResizer" title="Glisser pour redimensionner"></div>
+  <div class="title"><span class="dot"></span> Atelier <button class="help-btn" id="optionsBtn" title="Options" style="margin-left:auto">⚙</button><button class="help-btn" id="helpBtn" title="Aide">?</button></div>
+
+  <!-- Onglets : regroupent le flux Créer → Éditer → Jouer → Circuit -->
+  <div class="panel-tabs">
+    <button class="panel-tab" data-tab="create"><span class="pt-ico">🎲</span>Créer</button>
+    <button class="panel-tab active" data-tab="edit"><span class="pt-ico">✏️</span>Éditer</button>
+    <button class="panel-tab" data-tab="play"><span class="pt-ico">🏁</span>Jouer</button>
+    <button class="panel-tab" data-tab="circuit"><span class="pt-ico">💾</span>Circuit</button>
+  </div>
+
+  <div class="section" data-pane="edit">
+    <div class="label">Outil</div>
+    <div class="tool-grid">
+      <button class="btn tool-blocks" data-tool="blocks">🧩 Blocs de piste</button>
+      <button class="btn active" data-tool="sculpt">⛰️ Sculpt</button>
+      <button class="btn" data-tool="paint">🎨 Peint</button>
+      <button class="btn" data-tool="road">🛣 Route</button>
+      <button class="btn" data-tool="object">🌳 Objet</button>
+    </div>
+  </div>
+
+  <div class="section" id="blocksSection" data-pane="edit" style="display:none">
+    <div class="bb-top">
+      <div class="blocks-status" id="blocksStatus" role="status"></div>
+      <div class="bb-actions">
+        <button class="btn" id="blocksUndo">↶ Annuler</button>
+        <button class="btn blocks-close" id="blocksClose">⭕ Fermer la boucle</button>
+        <button class="btn blocks-test" id="blocksTest">🏁 Essayer</button>
+        <button class="btn" id="blocksSave">💾 Enregistrer</button>
+        <button class="btn bb-minor" id="blocksAdvanced">⚙ Avancé</button>
+        <button class="btn bb-minor" id="blocksQuit">✕ Quitter</button>
+      </div>
+    </div>
+    <div id="blocksDress" style="display:none">
+      <div class="label">Choisis le décor</div>
+      <div class="bb-themes" id="blocksThemes"></div>
+    </div>
+    <div class="blocks-grid" id="blocksGrid"></div>
+  </div>
+
+  <div class="section" id="paintSection" data-pane="edit" style="display:none">
+    <div class="label">Surface</div>
+    <div class="row wrap">
+      <button class="btn surface active" data-idx="0" data-name="herbe"><span class="sw" style="background:#73a247"></span>Herbe</button>
+      <button class="btn surface" data-idx="1" data-name="terre"><span class="sw" style="background:#6b4d33"></span>Terre</button>
+      <button class="btn surface" data-idx="2" data-name="neige"><span class="sw" style="background:#f2f2f9"></span>Neige</button>
+      <button class="btn surface" data-idx="3" data-name="route"><span class="sw" style="background:#2e2e33"></span>Route</button>
+      <button class="btn surface" data-idx="4" data-name="sable"><span class="sw" style="background:#d9bf80"></span>Sable</button>
+      <button class="btn surface" data-idx="5" data-name="pierre"><span class="sw" style="background:#8c8c93"></span>Pierre</button>
+    </div>
+  </div>
+
+  <div class="section" id="roadSection" data-pane="edit" style="display:none">
+    <div class="label">Tracé de route</div>
+    <div class="slider-row">
+      <label for="roadTension">Lissage</label>
+      <input type="range" id="roadTension" min="0" max="1" value="0.5" step="0.05">
+      <div class="val" id="roadTensionVal">0.50</div>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <button class="btn" id="roadUndo" title="Annuler la dernière action (Ctrl+Z)">↶ Annuler</button>
+      <button class="btn" id="roadClose">⭕ Boucler</button>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <button class="btn" id="roadClear">✕ Effacer tracé</button>
+    </div>
+
+    <div class="slider-row" style="margin-top:8px">
+      <label for="cpCount" title="Nombre de checkpoints répartis le long du tracé">Checkpoints</label>
+      <input type="range" id="cpCount" min="3" max="30" value="5" step="1">
+      <div class="val" id="cpCountVal">5</div>
+    </div>
+
+    <!-- Type of road being drawn (applies to NEW segments) -->
+    <div class="form-label" style="margin-top:10px;font-size:10px;color:var(--muted);letter-spacing:0.12em;text-transform:uppercase">Type de route à dessiner</div>
+    <div class="pill-row" id="roadTypePills">
+      <button class="pill active" id="segNormal" data-segt="normal">Normal</button>
+      <button class="pill" id="segBridge" data-segt="bridge">🌉 Pont</button>
+    </div>
+    <div id="roadTypeHint" style="margin-top:6px;font-size:10px;color:var(--muted);line-height:1.5">
+      💡 Clique sur un point vert pour <b>modifier</b> ce waypoint
+    </div>
+
+    <div class="form-label" style="margin-top:10px;font-size:10px;color:var(--muted);letter-spacing:0.12em;text-transform:uppercase">Vibreurs (virages)</div>
+    <div class="pill-row" id="roadKerbs">
+      <button class="pill" data-kerb="1">Rouge / blanc</button>
+      <button class="pill" data-kerb="0">Aucun</button>
+    </div>
+
+    <!-- Selected-waypoint mini-menu, populated by renderWaypointMenu() -->
+    <div id="waypointMenu" style="display:none;margin-top:12px;padding:10px;background:rgba(255,212,77,0.06);border:1px solid rgba(255,212,77,0.3);border-radius:8px">
+      <div style="font-size:12px;color:#ffd44d;font-weight:600;margin-bottom:10px">
+        📍 Waypoint <span id="waypointMenuIndex">—</span>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <button class="btn" id="wpInsertBtn" title="Insérer un waypoint au milieu du segment suivant">➕ Insérer après</button>
+        <button class="btn" id="wpDeleteBtn" style="color:#f78166" title="Supprimer ce waypoint">🗑 Supprimer</button>
+      </div>
+      <div style="font-size:10px;color:var(--muted);letter-spacing:0.12em;text-transform:uppercase;margin-bottom:4px">Type du segment qui part d'ici</div>
+      <div class="pill-row">
+        <button class="pill" id="wpSegNormal" data-wpsegt="normal">Normal</button>
+        <button class="pill" id="wpSegBridge" data-wpsegt="bridge">🌉 Pont</button>
+      </div>
+      <div style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5">
+        Clic G sur le terrain = déplacer ce point<br>
+        Clic D sur un point = supprimer
+      </div>
+    </div>
+  </div>
+
+  <div class="section" id="objectSection" data-pane="edit" style="display:none">
+    <div class="label">Objet</div>
+    <div class="obj-cat">🌳 Végétation</div>
+    <div class="obj-grid">
+      <button class="btn obj-type active" data-obj="tree"><span class="obj-emoji">🌲</span><span class="obj-name">Sapin</span></button>
+      <button class="btn obj-type" data-obj="oak"><span class="obj-emoji">🌳</span><span class="obj-name">Chêne</span></button>
+      <button class="btn obj-type" data-obj="birch"><span class="obj-emoji">🌿</span><span class="obj-name">Bouleau</span></button>
+      <button class="btn obj-type" data-obj="palm"><span class="obj-emoji">🌴</span><span class="obj-name">Palmier</span></button>
+      <button class="btn obj-type" data-obj="cactus"><span class="obj-emoji">🌵</span><span class="obj-name">Cactus</span></button>
+    </div>
+    <div class="obj-cat">🪨 Rochers</div>
+    <div class="obj-grid">
+      <button class="btn obj-type" data-obj="rock"><span class="obj-emoji">🪨</span><span class="obj-name">Rocher</span></button>
+    </div>
+    <div class="obj-cat">🏗️ Structures</div>
+    <div class="obj-grid">
+      <button class="btn obj-type" data-obj="house"><span class="obj-emoji">🏠</span><span class="obj-name">Maison</span></button>
+      <button class="btn obj-type" data-obj="pyramid"><span class="obj-emoji">🔺</span><span class="obj-name">Pyramide</span></button>
+    </div>
+    <div class="obj-cat">🚧 Signalisation</div>
+    <div class="obj-grid">
+      <button class="btn obj-type" data-obj="barrier"><span class="obj-emoji">🚧</span><span class="obj-name">Barrière</span></button>
+      <button class="btn obj-type" data-obj="tires"><span class="obj-emoji">🛞</span><span class="obj-name">Pneus</span></button>
+      <button class="btn obj-type" data-obj="hay"><span class="obj-emoji">🌾</span><span class="obj-name">Paille</span></button>
+      <button class="btn obj-type" data-obj="cone"><span class="obj-emoji">🔶</span><span class="obj-name">Cône</span></button>
+      <button class="btn obj-type" data-obj="sign"><span class="obj-emoji">🪧</span><span class="obj-name">Panneau</span></button>
+      <button class="btn obj-type" data-obj="flag"><span class="obj-emoji">🚩</span><span class="obj-name">Drapeau</span></button>
+    </div>
+    <div class="obj-cat">💡 Éclairage</div>
+    <div class="obj-grid">
+      <button class="btn obj-type" data-obj="lamp"><span class="obj-emoji">💡</span><span class="obj-name">Lampadaire</span></button>
+    </div>
+    <div class="help" style="margin-top:8px">
+      <kbd>Clic G</kbd> placer · <kbd>Clic D</kbd> effacer · maintiens pour enchaîner
+    </div>
+  </div>
+
+  <div class="section" id="brushSection" data-pane="edit">
+    <div class="label">Pinceau</div>
+    <div class="slider-row">
+      <label for="brushSize">Taille</label>
+      <input type="range" id="brushSize" min="1" max="20" value="6" step="0.5">
+      <div class="val" id="brushSizeVal">6.0</div>
+    </div>
+    <div class="slider-row" id="brushStrengthRow">
+      <label for="brushStrength">Force</label>
+      <input type="range" id="brushStrength" min="0.05" max="1.5" value="0.4" step="0.05">
+      <div class="val" id="brushStrengthVal">0.40</div>
+    </div>
+    <div class="slider-row" id="objDensityRow" style="display:none">
+      <label for="objDensity">Densité</label>
+      <input type="range" id="objDensity" min="1" max="30" value="5" step="1">
+      <div class="val" id="objDensityVal">5</div>
+    </div>
+  </div>
+
+  <div class="section" id="waterSection" data-pane="edit">
+    <div class="label">💧 Eau</div>
+    <div class="row" style="align-items:center;gap:8px">
+      <label for="waterEnabled" style="flex:1;font-size:13px;color:var(--text);cursor:pointer">Activée</label>
+      <input type="checkbox" id="waterEnabled">
+    </div>
+    <div class="slider-row" id="waterLevelRow" style="display:none">
+      <label for="waterLevel">Niveau</label>
+      <input type="range" id="waterLevel" min="-5" max="10" value="-0.5" step="0.1">
+      <div class="val" id="waterLevelVal">-0.5</div>
+    </div>
+  </div>
+
+  <div class="section" id="terrainOpsSection" data-pane="edit">
+    <div class="label">⛰️ Terrain</div>
+    <div class="row" style="margin-top:2px">
+      <button class="btn" id="flattenBtn">📏 Aplatir</button>
+      <button class="btn" id="resetBtn">↺ Reset</button>
+    </div>
+  </div>
+
+  <div class="section" data-pane="create">
+    <div class="label">🎲 Nouveau circuit</div>
+
+    <div class="gen-step">1 · Taille de la map</div>
+    <div class="size-cards" id="genSizes">
+      <button class="size-card" data-gensize="80"><span class="szc-name">Petit</span><span class="szc-sub">Karting</span></button>
+      <button class="size-card" data-gensize="150"><span class="szc-name">Moyen</span><span class="szc-sub">1–2 thèmes</span></button>
+      <button class="size-card" data-gensize="300"><span class="szc-name">Grand</span><span class="szc-sub">1–4 thèmes</span></button>
+    </div>
+
+    <div id="genThemeStep" class="gen-theme-host" style="margin-top:2px"></div>
+
+    <div class="gen-step">Génère ton circuit</div>
+    <div class="row">
+      <button class="btn gen-action gen-go" id="genGoBtn" disabled>🔄 Générer</button>
+      <button class="btn gen-action gen-go" id="figure8Btn" disabled>∞ Circuit en 8</button>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <button class="btn gen-action" id="genDiceBtn" title="Taille + thème(s) au hasard, puis génère">🎲 Au hasard</button>
+      <button class="btn gen-action gen-danger" id="clearMapBtn">🗑️ Vider la map</button>
+    </div>
+  </div>
+
+  <div class="section" data-pane="play">
+    <div class="label">🏁 Jouer</div>
+    <div class="row" style="margin-top:2px">
+      <button class="btn" id="testBtn" style="background:linear-gradient(180deg,#1e3a25,#15281a);border-color:#2d5836;color:#3fb950">🚗 Tester (solo)</button>
+    </div>
+    <p style="margin-top:10px;font-size:11px;color:var(--muted);line-height:1.6">
+      Juste pour essayer ton circuit. Le chrono et la course contre l'IA se font
+      dans <b>🏁 Course</b>, une fois le circuit enregistré.
+    </p>
+    <div class="label" style="margin-top:14px">🏅 Médailles</div>
+    <div id="medalPanel" class="medal-panel"></div>
+  </div>
+
+  <div class="section" data-pane="circuit">
+    <div class="label">💾 Mon circuit</div>
+    <div class="row" style="margin-top:2px">
+      <button class="btn" id="saveBtn">💾 Sauver</button>
+      <button class="btn" id="loadBtn">📂 Charger</button>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <button class="btn" id="exportGlbBtn">📦 Export GLB</button>
+    </div>
+    <div class="row" style="margin-top:6px;gap:6px">
+      <button class="btn" id="exportCircuitBtn" title="Télécharger le circuit pour le partager">📤 Exporter</button>
+      <button class="btn" id="importCircuitBtn" title="Importer un circuit partagé">📥 Importer</button>
+    </div>
+    <input type="file" id="importCircuitInput" accept=".json" style="display:none">
+  </div>
+
+
+</div>
+
+
+
+<button id="shortcutsBtn" class="brand" title="Voir les raccourcis clavier">⌨ Raccourcis</button>
+
+<!-- Floating, draggable shortcuts window -->
+<div id="shortcutsWindow" style="display:none">
+  <div id="shortcutsWindowHead" class="shortcuts-head">
+    <span>⌨ Raccourcis clavier</span>
+    <button id="shortcutsCloseBtn" class="shortcuts-close" title="Fermer">✕</button>
+  </div>
+  <div class="shortcuts-body">
+    <div class="sc-group" data-ctx="edit">
+      <div class="sc-group-title">Outils</div>
+      <div class="sc-row"><span data-keycap="tool_sculpt"></span> <span>Sculpt</span></div>
+      <div class="sc-row"><span data-keycap="tool_paint"></span> <span>Peint</span></div>
+      <div class="sc-row"><span data-keycap="tool_road"></span> <span>Route</span></div>
+      <div class="sc-row"><span data-keycap="tool_object"></span> <span>Objet</span></div>
+      <div class="sc-row"><span data-keycap="brush_minus"></span>/<span data-keycap="brush_plus"></span> <span>Pinceau − / +</span></div>
+    </div>
+    <div class="sc-group" data-ctx="edit">
+      <div class="sc-group-title">Historique</div>
+      <div class="sc-row"><kbd>Ctrl+Z</kbd> <span>Annuler</span></div>
+      <div class="sc-row"><kbd>Ctrl+Y</kbd> <span>Refaire</span></div>
+    </div>
+    <div class="sc-group" data-ctx="edit">
+      <div class="sc-group-title">Caméra (édition)</div>
+      <div class="sc-row"><kbd>Shift</kbd> <span>Mode caméra (toggle)</span></div>
+      <div class="sc-row"><kbd>↑↓←→</kbd> <span>Déplacer</span></div>
+      <div class="sc-row"><span data-keycap="cam_recenter"></span> <span>Recentrer</span></div>
+      <div class="sc-row"><span class="sc-mouse">Molette</span> <span>Zoom</span></div>
+      <div class="sc-row"><span class="sc-mouse">Clic milieu</span> <span>Rotation</span></div>
+    </div>
+    <div class="sc-group" data-ctx="edit">
+      <div class="sc-group-title">Outil Route</div>
+      <div class="sc-row"><span class="sc-mouse">Clic G</span> <span>Poser / sélectionner waypoint</span></div>
+      <div class="sc-row"><span class="sc-mouse">Clic D</span> <span>Supprimer waypoint</span></div>
+      <div class="sc-row"><kbd>Backspace</kbd> <span>Retire le dernier waypoint</span></div>
+      <div class="sc-row"><kbd>Entrée</kbd> <span>Ferme la boucle</span></div>
+    </div>
+    <div class="sc-group" data-ctx="race">
+      <div class="sc-group-title">Conduite</div>
+      <div class="sc-row"><span data-keycap="throttle"></span> <span>Accélérer</span></div>
+      <div class="sc-row"><span data-keycap="brake"></span> <span>Freiner / marche arrière</span></div>
+      <div class="sc-row"><span data-keycap="left"></span> <span>Tourner à gauche</span></div>
+      <div class="sc-row"><span data-keycap="right"></span> <span>Tourner à droite</span></div>
+      <div class="sc-row"><span data-keycap="handbrake"></span> <span>Frein à main (drift)</span></div>
+    </div>
+    <div class="sc-group" data-ctx="race">
+      <div class="sc-group-title">Caméra (course)</div>
+      <div class="sc-row"><span data-keycap="camera"></span> <span>Changer de vue caméra</span></div>
+      <div class="sc-row"><span data-keycap="respawn"></span> <span>Respawn (remettre la voiture)</span></div>
+    </div>
+    <div class="sc-group" data-ctx="race">
+      <div class="sc-group-title">Pause</div>
+      <div class="sc-row"><kbd>Échap</kbd> <span>Menu pause</span></div>
+      <div class="sc-row"><span class="sc-note">Solo</span> <span>Reprendre · Recommencer · Quitter</span></div>
+      <div class="sc-row"><span class="sc-note">Multi</span> <span>Reprendre · Abandonner (spectateur) · Quitter</span></div>
+    </div>
+    <div class="sc-group" data-ctx="race">
+      <div class="sc-group-title">Multijoueur — Spectateur</div>
+      <div class="sc-row"><kbd>Échap</kbd> <span>Menu spectateur (continuer / quitter)</span></div>
+      <div class="sc-row"><span class="sc-mouse">Souris</span> <span>Caméra libre comme l'éditeur (clic G rotation · clic D pan · molette zoom)</span></div>
+      <div class="sc-row"><span class="sc-mouse">Panneau</span> <span>Suivre un joueur ou vue carte libre</span></div>
+    </div>
+    <div class="sc-group" data-ctx="both">
+      <div class="sc-group-title">Général</div>
+      <div class="sc-row"><kbd>Échap</kbd> <span>Édition : retour accueil · Course : pause</span></div>
+    </div>
+  </div>
+</div>
+
+<!-- Camera-view toggle button — only visible during a race -->
+<button id="cameraViewBtn" style="display:none">🎥 Suivi</button>
+
+<div id="raceBanner" class="banner" style="display:none">TOUR 1</div>
+
+<!-- ────────── MULTI LOBBY ────────── -->
+<div id="multiLobby" style="display:none">
+  <div class="lobby-card">
+    <div class="lobby-head">
+      <h2>Salon</h2>
+      <div class="multi-code-row" id="multiCodeRow">
+        <span>Code</span>
+        <span class="multi-code" id="multiCode"></span>
+        <button class="btn" id="multiCopyBtn">Copier le lien</button>
+        <button class="btn" id="multiShareBtn">Partager</button>
+      </div>
+    </div>
+    <input id="multiLinkField" class="multi-link" readonly aria-label="Lien d'invitation" style="display:none">
+    <div class="lobby-body" id="multiLobbyBody">
+      <div class="lobby-circuit">
+        <div class="lobby-thumb" id="multiThumb"></div>
+        <b id="multiCircName"></b>
+        <div class="lobby-laps" id="multiLapsRow"></div>
+        <button class="btn" id="multiChangeCircuitBtn">Changer de circuit</button>
+        <button class="btn" id="multiKeepCircuitBtn">Garder ce circuit</button>
+      </div>
+      <div class="lobby-players">
+        <div class="multi-player-list" id="multiPlayerList"></div>
+        <div class="lobby-me">
+          <input id="multiNameInput" maxlength="16" aria-label="Ton pseudo" autocomplete="off">
+          <select id="multiCarSelect" aria-label="Ta voiture"></select>
+          <div id="multiColorRow" class="multi-color-row"></div>
+        </div>
+      </div>
+    </div>
+    <div class="multi-status" id="multiStatus" role="status"></div>
+    <div class="multi-actions">
+      <button class="btn" id="multiQuitBtn">Quitter</button>
+      <button class="btn multi-main" id="multiReadyBtn">Je suis prêt</button>
+      <button class="btn multi-main" id="multiLancerBtn" disabled>Lancer la course</button>
+    </div>
+  </div>
+</div>
+
+<!-- Décompte « fin de course » (multi) : 30 s après le 1er arrivé -->
+<div id="finishCountdown" style="display:none;position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:240;background:rgba(13,17,23,0.92);border:1px solid #f0b429;color:#ffd44d;font-weight:700;padding:8px 18px;border-radius:20px;font-size:15px;pointer-events:none;box-shadow:0 6px 20px rgba(0,0,0,0.5)">⏱ Fin de course</div>
+
+<!-- ────────── SPECTATEUR ────────── -->
+<div id="spectatorPanel" style="display:none">
+  <span class="spec-label">Course déjà commencée : tu regardes, tu joueras la prochaine</span>
+  <div id="specPlayerBtns"></div>
+  <button class="btn" id="specMapToggle">🎥 Caméra libre</button>
+</div>
+<canvas id="specMapCanvas" style="display:none" width="160" height="160"></canvas>
+
+<!-- ────────── COUNTDOWN OVERLAY ────────── -->
+<div id="countdownOverlay" style="display:none">
+  <div class="countdown-text" id="countdownText">3</div>
+</div>
+
+<!-- ────────── RACE END RESULTS ────────── -->
+<div id="raceEndModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div class="modal-title">🏁 Résultats</div>
+    </div>
+    <div class="modal-body">
+      <div class="race-result-pos" id="raceEndPos">—</div>
+      <div class="race-result-sub" id="raceEndSub">Position finale</div>
+      <div class="race-result-time-wrap" id="raceEndTimeWrap">
+        <div class="form-label">Meilleur tour</div>
+        <div class="race-result-time" id="raceEndBestLap">--:--</div>
+        <div class="race-result-record" id="raceEndRecord" style="display:none">🏆 Nouveau record !</div>
+        <div class="race-result-medal" id="raceEndMedal" style="display:none"></div>
+      </div>
+      <h3>Classement final</h3>
+      <div id="raceEndScoreboard"></div>
+      <div class="modal-actions">
+        <button class="btn" id="raceEndExitBtn">⏸ Quitter</button>
+        <button class="btn primary" id="raceEndNextBtn" style="display:none">Circuit suivant →</button>
+        <button class="btn" id="raceEndReverseBtn">↩ Sens inverse</button>
+        <button class="btn primary" id="raceEndReplayBtn">🔄 Rejouer</button>
+        <button class="btn primary" id="raceEndLobbyBtn" style="display:none">Retour au salon</button>
+        <button class="btn primary" id="raceEndRematchBtn" style="display:none">Revanche</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ────────── START SCREEN ────────── -->
+<div id="startScreen" class="start-screen">
+  <div class="start-hero">
+    <h1>Pleine<br>Courbe</h1>
+    <p class="start-tagline">Dessine ta piste. Prends-la à fond.</p>
+    <p class="gpu-notice" id="gpuNotice" hidden>L’accélération graphique est coupée dans ton navigateur : le jeu va ramer. Active-la dans Paramètres › Système, puis relance-le.</p>
+  </div>
+  <nav class="start-actions">
+    <button class="start-go" data-start="campaign">Jouer</button>
+    <button class="start-link" data-start="build">Créer un circuit</button>
+    <button class="start-link" data-start="play">Mes circuits</button>
+    <button class="start-link" data-start="multi">Multijoueur</button>
+    <button class="start-link" data-start="garage">Ma voiture</button>
+  </nav>
+
+  <div class="start-mini-row">
+    <button class="start-btn-mini" id="startHelpBtn">
+      <div class="start-btn-mini-icon">❓</div>
+      <div class="start-btn-mini-label">Aide</div>
+    </button>
+    <button class="start-btn-mini" id="startOptionsBtn">
+      <div class="start-btn-mini-icon">⚙️</div>
+      <div class="start-btn-mini-label">Options</div>
+    </button>
+    <button class="start-btn-mini" id="startFullscreenBtn">
+      <div class="start-btn-mini-icon" id="fullscreenIcon">⛶</div>
+      <div class="start-btn-mini-label" id="fullscreenLabel">Plein écran</div>
+    </button>
+  </div>
+</div>
+
+<!-- ────────── CAMPAGNE ────────── -->
+<div id="campaignModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card camp-modal">
+    <div class="modal-head">
+      <div class="modal-title">Choisis ton circuit</div>
+      <span class="camp-count" id="campaignCount"></span>
+      <button class="modal-x" data-close-modal="campaignModal" aria-label="Fermer">✕</button>
+    </div>
+    <div class="modal-body">
+      <p class="camp-hint">Chaque médaille ouvre un circuit de plus. Flèches ou ZQSD pour rouler, Espace pour déraper : relâche au bon moment, ça donne un boost.</p>
+      <div class="camp-grid" id="campaignList"></div>
+    </div>
+  </div>
+</div>
+<div id="loadVeil" style="display:none"><b id="loadVeilName"></b><span>Préparation du circuit…</span></div>
+
+<!-- ────────── MULTI MODAL ────────── -->
+<div id="multiModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card">
+    <div class="modal-head">
+      <button class="btn multi-back" id="multiBackBtn">← Retour</button>
+      <div class="modal-title">Jouer avec des potes</div>
+      <button class="modal-x" data-close-modal="multiModal" aria-label="Fermer">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="multi-error" id="multiError" role="alert"></div>
+      <div class="multi-choice" id="mHome">
+        <button class="multi-big multi-big--create" id="multiGoHost"><b>Créer</b><span>Tu choisis le circuit et tu invites</span></button>
+        <button class="multi-big multi-big--join" id="multiGoJoin"><b>Rejoindre</b><span>On t'a envoyé un code ou un lien</span></button>
+      </div>
+      <div id="mPaneHost" style="display:none">
+        <div id="mHostView"></div>
+      </div>
+      <div class="multi-join" id="mPaneJoin" style="display:none">
+        <label class="form-label" for="multiJoinCode">Code du salon</label>
+        <input type="text" id="multiJoinCode" class="multi-join-code" placeholder="K7PX2M" autocomplete="off" autocapitalize="characters" spellcheck="false">
+        <label class="form-label" for="multiPseudo">Ton pseudo</label>
+        <input type="text" id="multiPseudo" class="multi-pseudo" maxlength="16" placeholder="Pilote" autocomplete="off">
+        <button class="multi-go" id="multiJoinBtn">Rejoindre</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ────────── SAVE MODAL ────────── -->
+<div id="saveModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div class="modal-title">💾 Sauver le circuit</div>
+      <button class="modal-x" data-close-modal="saveModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-label">Nom du circuit <span style="color:#f78166">*</span></div>
+      <input type="text" id="saveName" placeholder="Ex : Circuit montagne, Boucle forêt..." maxlength="60">
+      <div id="saveError" class="save-error" style="display:none"></div>
+      <div style="display:flex;align-items:center;gap:6px;margin-top:8px;flex-wrap:wrap">
+        <span style="font-size:11px;color:var(--muted)">💡 Idées :</span>
+        <div id="saveSuggestions" style="display:flex;gap:6px;flex-wrap:wrap;flex:1"></div>
+        <button class="btn" id="saveSuggestBtn" style="padding:4px 10px;font-size:11px" title="Régénérer des suggestions">🔄</button>
+      </div>
+      <div class="form-hint" style="margin-top:8px">Choisis un nom mémorable — tu le retrouveras dans la liste.</div>
+      <div class="modal-actions">
+        <button class="btn" id="saveDownloadBtn">📥 Télécharger fichier</button>
+        <button class="btn primary" id="saveBrowserBtn">📌 Sauver ici</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ────────── CIRCUITS MODAL ────────── -->
+<div id="circuitsModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div class="modal-title">📂 Mes circuits</div>
+      <button class="modal-x" data-close-modal="circuitsModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="circuitsList" class="circuit-list"></div>
+      <div class="modal-actions" id="circuitsModalActions">
+        <button class="btn" id="circuitsImportBtn">📁 Importer un fichier .json</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ────────── BUILD CHOICE MODAL (Construction : Nouveau / Ouvrir) ────────── -->
+<div id="buildChoiceModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card" style="width:min(540px,96vw)">
+    <div class="modal-head">
+      <div class="modal-title">🛠️ Construction</div>
+      <button class="modal-x" data-close-modal="buildChoiceModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="build-choice-grid">
+        <button class="build-choice" id="buildBlocksBtn">
+          <div class="bc-ico">🧩</div>
+          <div class="bc-label">Avec des blocs</div>
+          <div class="bc-sub">Droites, virages, montées, tremplins, turbos : pose-les bout à bout, puis roule.</div>
+        </button>
+        <button class="build-choice" id="buildNewBtn">
+          <div class="bc-ico">✏️</div>
+          <div class="bc-label">Dessin libre</div>
+          <div class="bc-sub">Démarre sur un terrain vide, prêt à sculpter ou à générer.</div>
+        </button>
+        <button class="build-choice" id="buildOpenBtn">
+          <div class="bc-ico">📂</div>
+          <div class="bc-label">Ouvrir un circuit</div>
+          <div class="bc-sub">Reprends un circuit déjà créé pour le modifier.</div>
+        </button>
+        <button class="build-choice" id="buildGuideBtn">
+          <div class="bc-ico">🎓</div>
+          <div class="bc-label">Tutoriel guidé</div>
+          <div class="bc-sub">Apprends à construire pas à pas, guidé directement dans l'éditeur.</div>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ────────── CONFIRM MODAL (Esc / quitter) ────────── -->
+<div id="confirmModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card confirm-card">
+    <div class="confirm-icon" id="confirmIcon">⚠️</div>
+    <div class="confirm-title" id="confirmTitle">Quitter ?</div>
+    <div class="confirm-message" id="confirmMessage"></div>
+    <div class="confirm-actions">
+      <button class="btn confirm-btn-cancel" id="confirmCancelBtn">Je reste ici</button>
+      <button class="btn confirm-btn-ok" id="confirmOkBtn">Oui, quitter</button>
+    </div>
+  </div>
+</div>
+
+<!-- ────────── PAUSE MENU (during race) ────────── -->
+<div id="pauseModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card pause-card">
+    <div class="pause-title">⏸ Pause</div>
+    <div class="pause-sub">La course est en attente</div>
+    <div class="pause-actions">
+      <button class="btn pause-btn-resume" id="pauseResumeBtn">▶ Reprendre</button>
+      <button class="btn pause-btn-restart" id="pauseRestartBtn">↻ Recommencer</button>
+      <button class="btn pause-btn-quit" id="pauseQuitBtn">⏏ Quitter la course</button>
+    </div>
+  </div>
+</div>
+
+<!-- ────────── HELP MODAL ────────── -->
+<div id="helpModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div class="modal-title">❓ Aide</div>
+      <button class="modal-x" data-close-modal="helpModal">✕</button>
+    </div>
+    <div class="modal-body">
+
+      <div class="help-section help-green">
+        <div class="help-section-head">🏗️ Construire ton premier circuit — pas à pas</div>
+        <ol style="margin:0;padding-left:22px;display:flex;flex-direction:column;gap:11px;font-size:13px;line-height:1.55;color:var(--text)">
+          <li><b>Avec des blocs (le plus simple)</b> : à l'accueil, <b>Créer un circuit</b> → <b>Avec des blocs</b>. Clique les pièces une par une (droite, virage, montée, tremplin, turbo…), puis <b>Fermer la boucle</b>. Choisis un décor et clique <b>Essayer la piste</b>.</li>
+          <li><b>En dessin libre</b> : <b>Créer un circuit</b> → <b>Dessin libre</b>. Tu arrives dans l'éditeur, onglet <b>🎲 Créer</b>.</li>
+          <li>Choisis une <b>taille</b> (Petit / Moyen / Grand) et un ou plusieurs <b>thèmes</b> (montagne, désert, forêt, karting…).</li>
+          <li><b>Le plus rapide</b> — clique <b>🎲 Au hasard</b> : un circuit complet (terrain + route en boucle + décor) est généré en 2 s, prêt à jouer.</li>
+          <li><span style="color:#3fb950;font-weight:700">👉 Et surtout : tu peux TOUT retoucher.</span> Un circuit aléatoire n'est qu'un point de départ — passe en <b>✏️ Éditer</b> pour modifier la route, le relief, les surfaces et les objets.</li>
+          <li>Ou pars d'une <b>page blanche</b> et trace tout toi-même avec les 4 outils ci-dessous.</li>
+          <li>Quand ça te plaît : onglet <b>🏁 Jouer</b> pour tester, puis <b>💾 Circuit → Sauver</b> — il apparaît alors dans <b>Mes circuits</b>.</li>
+        </ol>
+        <div style="margin-top:10px;font-size:11px;color:var(--muted);font-style:italic"><kbd>Échap</kbd> ramène à l'accueil depuis l'éditeur ou la course.</div>
+      </div>
+
+      <div class="help-section help-green">
+        <div class="help-section-head">🏠 Démarrer</div>
+        <ul>
+          <li><b>Jouer</b> — la campagne : 10 circuits, chaque médaille en ouvre un de plus</li>
+          <li><b>Mes circuits</b> — lance une course sur l'un de tes circuits enregistrés</li>
+          <li><b>Créer un circuit</b> — ouvre un circuit pour le modifier, ou crée-en un nouveau (vierge ou aléatoire)</li>
+          <li>L'écran d'accueil revient avec <kbd>Échap</kbd> depuis l'éditeur ou la course</li>
+        </ul>
+      </div>
+
+      <div class="help-section help-green">
+        <div class="help-section-head">🛠️ Construction — Outils</div>
+        <div class="help-grid">
+          <div class="help-grid-item"><span class="help-icon">⛰️</span><div><b>Sculpt</b><div class="help-sub">Clic G élève · Clic D abaisse</div></div></div>
+          <div class="help-grid-item"><span class="help-icon">🎨</span><div><b>Peint</b><div class="help-sub">Applique la surface choisie</div></div></div>
+          <div class="help-grid-item"><span class="help-icon">🛣</span><div><b>Route</b><div class="help-sub">Pose des waypoints reliés par une courbe</div></div></div>
+          <div class="help-grid-item"><span class="help-icon">🌳</span><div><b>Objet</b><div class="help-sub">G place · D enlève</div></div></div>
+        </div>
+        <div style="margin-top:10px;font-size:11px;line-height:1.6;color:var(--text)">
+          <b>Surfaces de peinture</b> : herbe, terre, neige, route, sable, pierre — chacune a sa friction.<br>
+          <b>Objets</b> (13 types) : sapin, chêne, bouleau, palmier, cactus, rocher, maison, pyramide, barrière, cône, panneau, drapeau, lampadaire. Chacun a un rayon de collision et une élasticité propres.
+        </div>
+      </div>
+
+      <div class="help-section help-green">
+        <div class="help-section-head">🛣 Outil Route — édition avancée</div>
+        <ul>
+          <li><b>Clic G dans le vide</b> = pose un waypoint au bout du tracé</li>
+          <li><b>Clic G sur un point vert</b> = sélectionne ce waypoint (devient jaune)</li>
+          <li><b>Clic G sur le terrain avec point sélectionné</b> = déplace ce point</li>
+          <li><b>Clic D sur un point</b> = supprime ce waypoint directement</li>
+          <li><b>➕ Insérer après</b> (menu jaune) = ajoute un point au milieu du segment suivant</li>
+          <li><b>Type de segment</b> : Normal ou 🌉 Pont (pour traverser vallées et zones basses)</li>
+          <li><b>⭕ Boucler</b> ferme le circuit en boucle · <b>✕ Effacer tracé</b> supprime tout</li>
+          <li><b>Lissage</b> ajuste la souplesse des courbes</li>
+        </ul>
+      </div>
+
+      <div class="help-section help-green">
+        <div class="help-section-head">🎲 Génération aléatoire</div>
+        <ul>
+          <li>Dans <b>🛠️ Construction</b> → <b>🆕 Nouvelle map</b> : <b>🎲 Au hasard</b> (panneau Créer), ou choisis taille + thèmes puis <b>🔄 Générer</b> / <b>∞ Circuit en 8</b></li>
+          <li>Crée terrain vallonné, route en boucle, arbres et rochers, barrières — prêt à jouer en 2 s</li>
+          <li><span style="color:#3fb950;font-weight:700">C'est 100% modifiable</span> : passe en <b>✏️ Éditer</b> pour retoucher la route, le relief, les surfaces et les objets.</li>
+        </ul>
+      </div>
+
+      <div class="help-section help-blue">
+        <div class="help-section-head">⌨️ Raccourcis · Édition</div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px">Outils <span style="font-style:italic">(modifiables via ⚙️ Options → 🎮 Contrôles)</span></div>
+        <div class="help-keys" style="margin-bottom:8px">
+          <span><span data-keycap="tool_sculpt"></span> Sculpt</span>
+          <span><span data-keycap="tool_paint"></span> Peint</span>
+          <span><span data-keycap="tool_road"></span> Route</span>
+          <span><span data-keycap="tool_object"></span> Objet</span>
+          <span><span data-keycap="brush_minus"></span>/<span data-keycap="brush_plus"></span> pinceau −/+</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px">Historique</div>
+        <div class="help-keys" style="margin-bottom:8px">
+          <span><kbd>Ctrl+Z</kbd> annuler</span>
+          <span><kbd>Ctrl+Y</kbd> ou <kbd>Ctrl+Shift+Z</kbd> refaire</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px">Caméra</div>
+        <div class="help-keys" style="margin-bottom:8px">
+          <span><kbd>Shift</kbd> mode caméra (toggle)</span>
+          <span><kbd>↑↓←→</kbd> déplacer</span>
+          <span><span data-keycap="cam_recenter"></span> recentrer</span>
+          <span>molette = zoom</span>
+          <span>clic milieu = rotation</span>
+        </div>
+        <div style="font-size:10px;color:var(--muted);margin-bottom:8px;font-style:italic">
+          En mode caméra : clic G ou D + glisser = déplacer la vue
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px">Outil Route</div>
+        <div class="help-keys" style="margin-bottom:8px">
+          <span><kbd>Backspace</kbd> retire le dernier waypoint</span>
+          <span><kbd>Entrée</kbd> ferme la boucle</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px">Général</div>
+        <div class="help-keys">
+          <span><kbd>Échap</kbd> retour à l'accueil</span>
+        </div>
+      </div>
+
+      <div class="help-section help-orange">
+        <div class="help-section-head">🏁 Course</div>
+        <ul>
+          <li><b>1, 2, 3 ou 5 IA</b> · 3 niveaux : <b>Facile</b> · <b>Difficile</b> · <b>Impossible</b> · <b>1, 3 ou 5 tours</b></li>
+          <li><b>Sens inverse</b> et <b>moment de la journée</b> (jour, nuit…) se choisissent avant le départ</li>
+          <li><b>Meilleur tour</b> mémorisé par circuit · <b>fantôme</b> du record visible pendant la course (sans IA) · <b>médaille</b> en fin de course</li>
+          <li><b>Barrières anti-coupure</b> repoussent la voiture si on sort du couloir</li>
+          <li><b>Checkpoints</b> doivent être franchis dans l'ordre pour valider le tour</li>
+          <li>3 vues caméra : <b>Suivi</b> (par défaut), <b>Vue haute</b> (panoramique), <b>Cockpit</b> (première personne)</li>
+        </ul>
+        <div style="font-size:11px;color:var(--muted);margin-top:10px;margin-bottom:6px">Conduite</div>
+        <div class="help-keys" style="margin-bottom:8px">
+          <span><span data-keycap="throttle"></span> accélérer</span>
+          <span><span data-keycap="brake"></span> freiner</span>
+          <span><span data-keycap="left"></span> gauche</span>
+          <span><span data-keycap="right"></span> droite</span>
+          <span><span data-keycap="handbrake"></span> frein à main (drift)</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px">Course</div>
+        <div class="help-keys">
+          <span><span data-keycap="camera"></span> changer de vue caméra</span>
+          <span><span data-keycap="respawn"></span> respawn</span>
+          <span><kbd>Échap</kbd> menu pause</span>
+        </div>
+        <div style="font-size:10px;color:var(--muted);margin-top:8px;font-style:italic">
+          Les touches de course sont fixes. Les raccourcis de construction, eux, se personnalisent via ⚙️ Options → 🎮 Contrôles.
+        </div>
+      </div>
+
+      <div class="help-section help-purple">
+        <div class="help-section-head">🌐 Multijoueur</div>
+        <ul>
+          <li><b>Inviter</b> : choisis un circuit (il faut y avoir déjà bouclé un tour en Course) → partage le <b>code du salon</b>. <b>Rejoindre</b> : entre le code.</li>
+          <li>Chaque pilote garde la <b>couleur et le style de sa voiture</b> (réglés au Garage) ; les noms (Pilote 1‑5) sont uniques. Jusqu'à <b>5 pilotes</b> + 3 spectateurs.</li>
+          <li>Le 1ᵉʳ arrivé lance un <b>compte à rebours de 30 s</b> pour laisser finir, puis tout le monde revient au salon.</li>
+          <li><kbd>Échap</kbd> en course → <b>Abandonner</b> (passer spectateur) ou <b>Quitter</b>.</li>
+        </ul>
+        <div style="font-size:11px;color:var(--muted);margin-top:10px;margin-bottom:6px">Spectateur</div>
+        <div class="help-keys">
+          <span>panneau = suivre un joueur</span>
+          <span>🗺 = caméra libre (comme l'éditeur)</span>
+          <span><kbd>Échap</kbd> menu</span>
+        </div>
+      </div>
+
+      <div class="help-section help-purple">
+        <div class="help-section-head">💾 Sauvegarde</div>
+        <div class="help-grid">
+          <div class="help-grid-item"><span class="help-icon">📌</span><div><b>Sauver ici</b><div class="help-sub">Dans le navigateur (rapide, limité)</div></div></div>
+          <div class="help-grid-item"><span class="help-icon">📁</span><div><b>Mode disque</b><div class="help-sub">Dossier sur ton PC (illimité)</div></div></div>
+          <div class="help-grid-item"><span class="help-icon">📥</span><div><b>.json</b><div class="help-sub">Fichier portable, ré-éditable</div></div></div>
+          <div class="help-grid-item"><span class="help-icon">📦</span><div><b>.glb</b><div class="help-sub">Pour Blender, Unity, Godot</div></div></div>
+        </div>
+        <ul style="margin-top:10px">
+          <li><b>Mode disque</b> à activer dans Options → 📁 Stockage des circuits (Chrome, Edge, Brave, Opera)</li>
+          <li><b>Brouillon auto</b> sauvegardé toutes les minutes — l'app te propose de le restaurer si tu quittes sans sauver</li>
+          <li><b>Suggestions de noms</b> proposées au moment de la sauvegarde (bouton 🔄 pour en générer d'autres)</li>
+          <li><b>Mes circuits</b> : grille avec vignettes (Course) ou liste compacte (Construction) — boutons ✏️ renommer · 📋 dupliquer · 🗑 supprimer</li>
+        </ul>
+      </div>
+
+      <div class="help-section help-purple">
+        <div class="help-section-head">⚙️ Options</div>
+        <ul>
+          <li><b>Résolution de rendu</b> : Auto (Retina) ou Performance (1×) si le jeu rame</li>
+          <li><b>Détail des ombres</b> : Faible / Moyen / Élevé</li>
+          <li><b>Stockage des circuits</b> : choisir un dossier disque ou rester en navigateur</li>
+          <li><b>Tout effacer</b> : supprime circuits + brouillon + réglages (avec confirmation)</li>
+        </ul>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<!-- ────────── TUTORIEL GUIDÉ (spotlight + bulle) ────────── -->
+<div id="guideHole"></div>
+<div id="guideTip">
+  <div class="gt-step" id="gtStep"></div>
+  <div class="gt-title" id="gtTitle"></div>
+  <div class="gt-text" id="gtText"></div>
+  <div class="gt-actions">
+    <button class="gt-btn" id="gtPrev">← Précédent</button>
+    <button class="gt-btn primary" id="gtNext">Suivant →</button>
+    <button class="gt-skip" id="gtSkip">Passer</button>
+  </div>
+</div>
+
+<!-- ────────── OPTIONS MODAL ────────── -->
+<div id="optionsModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div class="modal-title">⚙️ Options</div>
+      <button class="modal-x" data-close-modal="optionsModal">✕</button>
+    </div>
+    <div class="opt-tabs">
+      <button class="opt-tab active" data-opt-tab="sound">🔊 Son</button>
+      <button class="opt-tab" data-opt-tab="image">🖥️ Image</button>
+      <button class="opt-tab" data-opt-tab="drive">🏎️ Conduite</button>
+      <button class="opt-tab" data-opt-tab="keys">⌨️ Touches</button>
+    </div>
+    <div class="modal-body">
+      <section data-opt-page="sound">
+        <div class="form-label">Son du jeu</div>
+        <div class="pill-row">
+          <button class="pill" id="optSndOn">Activé</button>
+          <button class="pill" id="optSndOff">Coupé</button>
+        </div>
+        <div class="form-label">Volume</div>
+        <input id="optSoundVol" type="range" min="0" max="100" step="1" aria-label="Volume">
+      </section>
+
+      <section data-opt-page="image" hidden>
+        <p class="opt-help">Si le jeu rame, choisis « Fluide » et enlève les ombres.</p>
+        <div class="form-label">Netteté</div>
+        <div class="pill-row" id="qualityPixel">
+          <button class="pill" data-px="1">Fluide</button>
+          <button class="pill active" data-px="auto">Nette</button>
+        </div>
+        <div class="form-label">Ombres</div>
+        <div class="pill-row" id="qualityShadow">
+          <button class="pill" data-shd="off">Aucune</button>
+          <button class="pill" data-shd="low">Légères</button>
+          <button class="pill active" data-shd="med">Normales</button>
+          <button class="pill" data-shd="high">Fines</button>
+        </div>
+        <div class="form-label">Couleurs du circuit</div>
+        <div class="pill-row" id="qualityCircuitStyle">
+          <button class="pill" data-cs="naturel">Naturel</button>
+          <button class="pill" data-cs="vif">Vif</button>
+          <button class="pill" data-cs="arcade">Arcade</button>
+        </div>
+        <p class="opt-help" id="csHint"></p>
+      </section>
+
+      <section data-opt-page="drive" hidden>
+        <div class="form-label">Boutons à l'écran (pour jouer au doigt)</div>
+        <div class="pill-row" id="touchModePills">
+          <button class="pill" data-touch="auto">Automatique</button>
+          <button class="pill" data-touch="on">Toujours</button>
+          <button class="pill" data-touch="off">Jamais</button>
+        </div>
+        <p class="opt-help">« Automatique » les affiche sur téléphone et tablette seulement.</p>
+      </section>
+
+      <section data-opt-page="keys" hidden>
+        <div class="opt-keys">
+          <span>Accélérer</span><span><kbd>Z</kbd> ou <kbd>↑</kbd></span>
+          <span>Freiner, reculer</span><span><kbd>S</kbd> ou <kbd>↓</kbd></span>
+          <span>Tourner</span><span><kbd>Q</kbd> <kbd>D</kbd> ou <kbd>←</kbd> <kbd>→</kbd></span>
+          <span>Frein à main (déraper)</span><span><kbd>Espace</kbd></span>
+          <span>Changer de vue</span><span><kbd>C</kbd></span>
+          <span>Revenir sur la piste</span><span><kbd>R</kbd></span>
+        </div>
+        <button class="btn" id="openControlsBtn">Changer les touches de l'éditeur</button>
+      </section>
+
+      <details class="opt-files">
+        <summary>📁 Mes fichiers et mes données</summary>
+        <div id="diskStorageSection">
+          <!-- Filled by refreshDiskStorageUI() -->
+        </div>
+        <div id="storageStatus" class="storage-status" style="margin-top:10px"></div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn" id="clearAllDataBtn" style="color:#f78166">Tout effacer (circuits + réglages)</button>
+        </div>
+        <p class="opt-help">Effacer est définitif : partage d'abord les circuits que tu veux garder.</p>
+      </details>
+    </div>
+  </div>
+</div>
+
+<!-- ────────── CONTROLS MODAL (remap clavier + tactile) ────────── -->
+<div id="controlsModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div class="modal-title">🎮 Contrôles</div>
+      <button class="modal-x" data-close-modal="controlsModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <h3>⌨️ Raccourcis de construction</h3>
+      <p style="color:var(--muted);font-size:12px;margin-top:-4px">
+        Personnalise les touches de l'éditeur. Clique sur une touche puis appuie sur celle voulue (2 par action).
+      </p>
+      <div id="bindingsList" style="margin-top:12px"></div>
+      <div class="row" style="margin-top:14px">
+        <button class="btn" id="resetBindingsBtn">↺ Réinitialiser par défaut</button>
+      </div>
+      <p id="bindingHint" style="color:var(--muted);font-size:11px;margin-top:8px;min-height:14px"></p>
+      <p style="color:var(--muted);font-size:11px;margin-top:10px;font-style:italic">
+        Les touches de course (accélérer, freiner, etc.) sont fixes : <kbd>Z</kbd><kbd>Q</kbd><kbd>S</kbd><kbd>D</kbd> ou les flèches, <kbd>Espace</kbd> frein à main, <kbd>C</kbd> caméra, <kbd>R</kbd> respawn.
+      </p>
+
+    </div>
+  </div>
+</div>
+
+<!-- ────────── GARAGE MODAL (car skin picker) ────────── -->
+<div id="garageModal" class="modal-backdrop" style="display:none">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div class="modal-title">🚗 Ma voiture</div>
+      <button id="garageReset" class="garage-reset-top" title="Remettre la voiture d'origine">↺ Réinitialiser</button>
+      <button class="modal-x" data-close-modal="garageModal">✕</button>
+    </div>
+    <div class="modal-body garage-body">
+      <div class="garage-preview-col">
+        <!-- Aperçu 3D live (collé à gauche, reste visible au scroll) -->
+        <canvas id="garagePreviewCanvas" class="garage-preview-canvas"></canvas>
+      </div>
+      <div class="garage-controls-col">
+      <div class="garage-intro">
+        Compose ta voiture : silhouette, couleur et accessoires. Tout est appliqué en direct et conservé pour les prochaines courses.
+      </div>
+
+      <div class="garage-tabs">
+        <button class="garage-tab active" data-gtab="silhouette">🚙 Silhouette</button>
+        <button class="garage-tab" data-gtab="paint">🎨 Couleur</button>
+        <button class="garage-tab" data-gtab="motif">✨ Motifs</button>
+        <button class="garage-tab" data-gtab="acc">🔧 Accessoires</button>
+      </div>
+
+      <div data-gpane="silhouette">
+        <div class="skin-grid" id="skinGrid">
+          <!-- Filled by renderSkinGrid() -->
+        </div>
+      </div>
+
+      <div data-gpane="paint" style="display:none">
+        <div id="garageLockedNote" class="garage-locked-note" style="display:none">
+          🔒 Véhicule à <b>livrée officielle</b> — couleur, accessoires et motifs ne sont pas modifiables.
+        </div>
+        <div class="garage-section-label" id="paintLabel">Couleur</div>
+        <div class="paint-grid" id="paintGrid">
+          <!-- Filled by renderGarage() -->
+        </div>
+      </div>
+
+      <div data-gpane="motif" style="display:none">
+        <div id="motifLockedNote" class="garage-locked-note" style="display:none">
+          🔒 Véhicule à <b>livrée officielle</b> — motifs non modifiables.
+        </div>
+        <div class="garage-section-label" id="motifLabel">Motifs <span style="text-transform:none;letter-spacing:0;color:var(--muted);font-weight:400">— cumulables</span></div>
+        <div class="motif-type-row" id="motifTypeRow">
+          <!-- Filled by renderGarage() : toggles -->
+        </div>
+        <div id="motifConfig">
+          <!-- Filled by renderGarage() : couleur/numéro par motif activé -->
+        </div>
+      </div>
+
+      <div data-gpane="acc" style="display:none">
+        <div id="accLockedNote" class="garage-locked-note" style="display:none">
+          🔒 Accessoires non disponibles pour ce véhicule.
+        </div>
+        <div class="acc-row" id="accRow">
+          <!-- Filled by renderGarage() -->
+        </div>
+      </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═════════════════════ (Style du circuit déplacé dans la modale Options ⚙️) ═════════════════════ -->
+
+<!-- ═════════════════════ RACE HUD (new layout) ═════════════════════ -->
+<!-- All elements are independently positioned. They are shown/hidden together
+     when entering/exiting race mode via #testHUD's visibility. -->
+<div id="testHUD" style="display:none">
+  <!-- Top center: circuit name + lap & time -->
+  <div class="rhud-top-center">
+    <div class="rhud-circuit-name" id="rhudCircuitName">Circuit</div>
+    <div class="rhud-timer-row">
+      <div class="rhud-stat">
+        <div class="rhud-label">Tour</div>
+        <div class="rhud-value-big"><span id="hudLap">—</span><span class="rhud-unit" id="hudLapTarget"></span></div>
+      </div>
+      <div class="rhud-divider"></div>
+      <div class="rhud-stat">
+        <div class="rhud-label">Temps</div>
+        <div class="rhud-value-big" id="hudLapTime">--:--</div>
+      </div>
+      <div class="rhud-divider"></div>
+      <div class="rhud-stat">
+        <div class="rhud-label">Meilleur</div>
+        <div class="rhud-value-small" id="hudBestLap">--:--</div>
+      </div>
+      <div class="rhud-divider"></div>
+      <div class="rhud-stat">
+        <div class="rhud-label">CP</div>
+        <div class="rhud-value-small" id="hudCheckpoints">0/0</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Top right: scoreboard (only shown when AI race) -->
+  <div class="rhud-scoreboard" id="scoreboardWrap" style="display:none">
+    <div class="rhud-label">Classement</div>
+    <div id="scoreboard"></div>
+  </div>
+
+  <!-- Bottom-left: speedometer -->
+  <div class="rhud-speedo">
+    <div class="rhud-speed-value"><span id="hudSpeed">0</span></div>
+    <div class="rhud-speed-unit">km/h</div>
+  </div>
+
+  <!-- Hidden but kept for legacy code paths that read these -->
+  <span id="hudSurface" style="display:none">—</span>
+  <span id="hudGrip" style="display:none">—</span>
+  <button id="exitTestBtn" style="display:none">Quitter</button>
+
+  <!-- Son : bouton + popover (activation / volume). Dans #testHUD → visibilité auto. -->
+  <button id="soundBtn" aria-label="Réglages du son">🔊</button>
+  <div id="soundPop">
+    <div class="sp-row">
+      <span class="sp-title">Son</span>
+      <span class="sp-toggle"><button id="sndOn" type="button">On</button><button id="sndOff" type="button">Off</button></span>
+    </div>
+    <div class="sp-row"><input id="soundVol" type="range" min="0" max="100" step="1" aria-label="Volume"></div>
+  </div>
+
+  <!-- Overlay de conduite tactile : double joystick + actions -->
+  <div id="touchControls" style="display:none">
+    <div class="touch-util">
+      <button class="touch-util-btn tu-view" id="touchCamBtn" aria-label="Changer de vue"><span class="tu-ico">🎥</span><span id="touchCamLabel">Vue</span></button>
+      <button class="touch-util-btn" id="touchRestartBtn" aria-label="Recommencer"><span class="tu-ico">↻</span></button>
+      <button class="touch-util-btn" id="touchPauseBtn" aria-label="Pause"><span class="tu-ico">⏸</span></button>
+    </div>
+
+    <button class="touch-handbrake" id="touchHandbrake" aria-label="Frein à main">✋<span class="hb-label">Drift</span></button>
+
+    <div class="touch-joy touch-joy-steer" id="touchJoySteer">
+      <span class="touch-joy-hint left">◀</span>
+      <span class="touch-joy-hint right">▶</span>
+      <div class="touch-joy-thumb"></div>
+      <span class="touch-joy-label">Direction</span>
+    </div>
+
+    <div class="touch-joy touch-joy-drive" id="touchJoyDrive">
+      <span class="touch-joy-hint up">▲</span>
+      <span class="touch-joy-hint down">▼</span>
+      <div class="touch-joy-thumb"></div>
+      <span class="touch-joy-label">Avancer</span>
+    </div>
+  </div>
+</div>
+
+<input type="file" id="fileInput" accept=".json" style="display:none">
+
+<!-- Libs embarquées en local (offline) — voir app/vendor/. PeerJS reste un
+     global ; le multijoueur a quand même besoin d'internet (broker P2P). -->
+<script src="./vendor/peerjs.min.js"></script>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three.module.min.js",
+    "three/addons/": "./vendor/jsm/"
+  }
+}
+</script>
+
+<script type="module" src="game.js"></script>
+</body>
+</html>
+
+<style id="__om-edit-overrides">
+</style>
