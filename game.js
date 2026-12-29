@@ -4234,6 +4234,15 @@ function cleanLook(o) {
   return { rim: hex(o.rim), finish: CAR_FINISHES.some(f => f.key === o.finish) ? o.finish : 'gloss', motif: m, acc };
 }
 function myLook() { return cleanLook(carConfig); }
+// Chaque voiture garde son habillage (peinture, jantes, motifs, accessoires) : celui de la voiture choisie est dans carConfig,
+// ceux des autres attendent dans carConfig.looks.
+const habillage = o => ({ paint: Number.isFinite(o?.paint) ? o.paint & 0xffffff : null, ...cleanLook(o) });
+const habillageDe = k => habillage(k === carConfig.style ? carConfig : carConfig.looks?.[k]);
+function changerVoiture(k) {
+  if (k === carConfig.style || !Object.prototype.hasOwnProperty.call(CAR_STYLES, k)) return;
+  const l = habillageDe(k); carConfig.looks = { ...carConfig.looks, [carConfig.style]: habillageDe(carConfig.style) }; delete carConfig.looks[k];
+  Object.assign(carConfig, l, { style: k });
+}
 const DEFAULT_CAR_CONFIG = { style: DEFAULT_STYLE_KEY, paint: null, acc: {}, motif: defaultMotif() };
 
 // Charge la config unifiée ; retombe sur l'ancienne clé carStyle pour les
@@ -4247,6 +4256,7 @@ function loadCarConfig() {
       c.acc = c.acc || {};
       if (c.paint != null) c.paint = c.paint | 0;
       Object.assign(c, cleanLook(c));
+      c.looks = Object.fromEntries(Object.keys(CAR_STYLES).filter(k => k !== c.style && c.looks?.[k]).map(k => [k, habillage(c.looks[k])]));
       return c;
     }
   } catch (_) {}
@@ -5171,10 +5181,14 @@ function stopGaragePreview() {
 }
 
 // Vignettes : de vraies photos des voitures, une par image pour ne pas figer l'écran.
-const _gpThumbs = {}, _gpQueue = [];
+const _gpThumbs = {}, _gpSigs = {}, _gpQueue = [];
 let _gpThumb = null;
 function garageThumb(id, style, opts, rot) {
-  if (!_gpThumbs[id] && !_gpQueue.some(q => q.id === id)) _gpQueue.push({ id, style, opts, rot });
+  const sig = JSON.stringify(opts);                   // habillage changé : l'ancienne image reste jusqu'à la nouvelle
+  if (_gpSigs[id] !== sig) {
+    _gpSigs[id] = sig; const q = _gpQueue.find(q => q.id === id);
+    if (q) q.opts = opts; else _gpQueue.push({ id, style, opts, rot });
+  }
   return `<img data-thumb="${id}" alt="" ${_gpThumbs[id] ? `src="${_gpThumbs[id]}"` : ''}>`;
 }
 function _gpThumbStep() {
@@ -6059,9 +6073,8 @@ const GameAudio = (function () {
   }
 
   function startEngineSource() {
-    if (engineSrc || engineAsked) return;
-    engineAsked = true;
-    creerMoteur(ctx).then(n => {
+    if (engineAsked) return engineAsked;
+    return engineAsked = creerMoteur(ctx).then(n => {
       engineSrc = n; engineGain = ctx.createGain(); engineGain.gain.value = 0.0001;
       n.connect(engineGain).connect(bus.engine);
     }).catch(e => console.warn('son moteur indisponible :', e.message));
@@ -6091,6 +6104,7 @@ const GameAudio = (function () {
     if (!ensure()) return;
     if (ctx.state === 'suspended') ctx.resume();
     engineOn = true;
+    if (engineSrc) { engineGain.gain.cancelScheduledValues(0); for (const k of ['rpm', 'load', 'coupe']) engineSrc.parameters.get(k).cancelScheduledValues(0); }      // un coup de gaz du garage peut finir
     startEngineSource(); startSkid(); startAmbient();   // sinon les callbacks de decode le feront
   }
   function stopEngine() {
@@ -6203,6 +6217,23 @@ const GameAudio = (function () {
     g.gain.setValueAtTime(0, d); g.gain.linearRampToValueAtTime(0.06, d + 0.01); g.gain.exponentialRampToValueAtTime(0.0002, d + 0.08);
     o.connect(g).connect(bus.fx); o.start(d); o.stop(d + 0.09);
   }
+  // Garage : la voiture choisie donne un petit coup de gaz, avec son vrai moteur.
+  let essais = 0;
+  function coupDeGaz(cle) {
+    if (!bruits || !prefs.on || !ensure()) return;
+    if (ctx.state !== 'running') ctx.resume();
+    const no = ++essais;
+    startEngineSource().then(() => {
+      if (no !== essais || engineOn || !engineSrc) return;
+      const M = MOTEURS[cle] || MOTEURS.classique, t = ctx.currentTime + 0.02, P = engineSrc.parameters, rpm = P.get('rpm'), load = P.get('load'), g = engineGain.gain;
+      reglerMoteur(engineSrc, cle); moteurDe = cle;
+      for (const x of [rpm, load, g, P.get('coupe')]) x.cancelScheduledValues(0);
+      P.get('coupe').setValueAtTime(0, t);
+      rpm.setValueAtTime(M.ralenti, t); rpm.setTargetAtTime(M.ralenti + (M.maxi - M.ralenti) * 0.7, t + 0.08, 0.14); rpm.setTargetAtTime(M.ralenti, t + 0.55, 0.22);
+      load.setValueAtTime(0.3, t); load.setTargetAtTime(1, t + 0.08, 0.05); load.setTargetAtTime(0.1, t + 0.55, 0.08);
+      g.setTargetAtTime(0.24 * M.vol, t, 0.04); g.setTargetAtTime(0.0001, t + 0.95, 0.16);
+    });
+  }
   const enCourse = () => state.testMode && !_paused && $('raceEndModal').style.display === 'none';
   // Tout ce qui se clique ou se règle, même un circuit encore fermé.
   const bouton = x => x.closest?.('button, a[href], select, summary, input, label:has(input), [role="button"], [data-camp]') || (x instanceof Element && getComputedStyle(x).cursor === 'pointer' ? x : null);
@@ -6271,7 +6302,7 @@ const GameAudio = (function () {
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wireUI); else wireUI();
 
-  return { startEngine, stopEngine, updateEngine, beep, setOn, setVol, crash, horn, sample, boost, reception, tonnerre, setVehicle };
+  return { startEngine, stopEngine, updateEngine, beep, setOn, setVol, crash, horn, sample, boost, reception, tonnerre, setVehicle, coupDeGaz };
 })();
 
 // Manette : stick gauche ou croix = direction, gâchettes = gaz/frein, A ou R1 = dérapage.
@@ -9767,7 +9798,7 @@ function sendMe(change = {}) {
   updateLobbyUI();
 }
 function setMyCar(style, paint) {
-  if (style) carConfig.style = style;
+  if (style) changerVoiture(style);
   if (paint != null) carConfig.paint = paint;
   saveCarConfig(carConfig);
   rebuildCar();
@@ -13278,7 +13309,7 @@ function renderGarage() {
   const style = CAR_STYLES[carConfig.style] || CAR_STYLES[DEFAULT_STYLE_KEY], locked = !!style.locked, kart = !!style.shape.kart;
   $('garageName').textContent = style.name + ' · ' + style.tag;
   $('skinGrid').innerHTML = Object.entries(CAR_STYLES).map(([k, s]) =>
-    `<button class="gr-car ${k === carConfig.style ? 'on' : ''}" data-car="${k}">${garageThumb('car-' + k, k, {}, 0.75)}<span>${s.name}</span></button>`).join('');
+    `<button class="gr-car ${k === carConfig.style ? 'on' : ''}" data-car="${k}">${garageThumb('car-' + k, k, habillageDe(k), 0.75)}<span>${s.name}</span></button>`).join('');
   $('garageTabs').innerHTML = GARAGE_TABS.map(([k, n]) => `<button data-gtab="${k}" class="${k === garageTab ? 'on' : ''}">${n}</button>`).join('');
   const dots = (set, cur, act, extra = '') => `<div class="gr-dots">${set.map(p => `<button data-${act}="${p.hex}" class="gr-dot ${p.hex === cur ? 'on' : ''}" style="--c:${_hex6(p.hex)}" title="${p.name}" aria-label="${p.name}"></button>`).join('')}${extra}</div>`;
   const free = (cur, act, set) => `<label class="gr-dot gr-free ${set.some(p => p.hex === cur) ? '' : 'on'}" title="Choisir ma couleur"><input type="color" data-free="${act}" value="${_hex6(cur)}"></label>`;
@@ -13314,7 +13345,7 @@ $('garageModal').addEventListener('click', e => {
   const d = b.dataset, style = CAR_STYLES[carConfig.style] || CAR_STYLES[DEFAULT_STYLE_KEY], mcol = Object.keys(d).find(k => k.startsWith('mcol'));
   let pop = false;
   if (d.gtab) { garageTab = d.gtab; garageLook(garageTab); $('garagePane').scrollTop = 0; renderGarage(); return; }
-  if (d.car) { if (d.car === carConfig.style) return; carConfig.style = d.car; pop = true; }
+  if (d.car) { GameAudio.coupDeGaz(d.car); if (d.car === carConfig.style) return; changerVoiture(d.car); pop = true; }
   else if (d.paint) carConfig.paint = +d.paint;
   else if (d.rim) carConfig.rim = +d.rim;
   else if (d.finish) carConfig.finish = d.finish;
@@ -13329,14 +13360,15 @@ $('garageModal').addEventListener('click', e => {
     if (on && CAR_ACCESSORIES.find(a => a.key === d.acc).roof) for (const a of CAR_ACCESSORIES) if (a.roof) carConfig.acc[a.key] = false;
     carConfig.acc[d.acc] = on;
   }
-  else if (d.g === 'reset') { Object.assign(carConfig, { style: DEFAULT_STYLE_KEY, paint: null }, cleanLook({})); pop = true; }
+  else if (d.g === 'reset') { Object.assign(carConfig, habillage()); pop = true; }
   else if (d.g === 'random') {
     const one = a => a[Math.floor(Math.random() * a.length)], paint = one(CAR_PAINTS).hex, others = CAR_PAINTS.filter(c => Math.abs(_lum(c.hex) - _lum(paint)) > 0.2), motif = defaultMotif(), acc = {};
     for (const k of MOTIF_KINDS) if (Math.random() < 0.3) Object.assign(motif[k.key], { on: true, color: one(others).hex });
     motif.number.value = 1 + Math.floor(Math.random() * 99);
     for (const a of CAR_ACCESSORIES) acc[a.key] = !a.roof && Math.random() < 0.4;
     if (Math.random() < 0.6) acc[one(CAR_ACCESSORIES.filter(a => a.roof)).key] = true;
-    Object.assign(carConfig, { style: one(Object.keys(CAR_STYLES).filter(k => !CAR_STYLES[k].locked && k !== 'kart')), paint, rim: one(CAR_RIMS).hex, finish: one(CAR_FINISHES).key, motif, acc }); pop = true;
+    changerVoiture(one(Object.keys(CAR_STYLES).filter(k => !CAR_STYLES[k].locked && k !== 'kart')));
+    Object.assign(carConfig, { paint, rim: one(CAR_RIMS).hex, finish: one(CAR_FINISHES).key, motif, acc }); pop = true;
   } else return;
   applyCarConfig(pop); renderGarage();
 });
