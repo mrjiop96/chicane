@@ -1,5 +1,6 @@
 import { PIECES, buildTrack, parsePieces, trackBounds, trackLength, checkTrack, trackSVG } from './pieces.js';
 import { CAMPAIGN, CAMPAIGN_SIZE, NIVEAUX, OPEN_AT_START } from './campaign.js';
+import { ecrireLien, lireLien } from './lien.js';
 import { SAMPLES } from './audio-data.js';
 import { creerMoteur, creerConduite, reglerMoteur, MOTEURS, bruit } from './moteur-son.js';
 import { VOITURE } from './voiture3d.js';
@@ -7827,8 +7828,10 @@ function loadCircuitRecord(id) {
 }
 
 function enterTestMode(aiCount = 0) {
+  const decor = _decors.size ? _decors.get(empreinte(buildSaveData())) : null;
   if (objectInstances.length > 0) rebuildInstances();
   if (roadPoints.length >= 2) rebuildRoad();
+  if (decor) noterDecor(decor.theme, decor.seed);   // retouches faites par le jeu, pas par le joueur
   if (_cameraModeActive) setCameraMode(false);   // clean up before race
   state.testMode = true;
   const officiel = isCampaignId(state.currentCircuitId) && CAMPAIGN.find(c => 'camp:' + c.id === state.currentCircuitId);
@@ -8691,6 +8694,37 @@ function rebuildColorsFromWeights() {
 //  - weights quantized to 0–255 (byte precision, plenty for blending)
 //  - colors NOT stored — they're a pure function of weights × palette and we
 //    reconstruct them on load.
+// Décors posés par le jeu : empreinte du circuit → { theme, seed }. Tant que rien n'a été
+// retouché, ces deux valeurs suffisent à refaire le même décor ailleurs (lien de partage).
+const _decors = new Map();
+function empreinte(d) {
+  let h = 5381;
+  const mange = t => { for (const v of t) h = (Math.imul(h, 33) ^ v) >>> 0; };
+  mange(d.heightsQ); mange(d.weights1Q); mange(d.weights2Q);
+  const s = JSON.stringify([d.size, d.road.points, d.road.pads, d.road.segmentTypes, d.road.closed, d.road.width, d.road.tension, d.objects, d.water]);
+  for (let i = 0; i < s.length; i++) h = (Math.imul(h, 33) ^ s.charCodeAt(i)) >>> 0;
+  return h;
+}
+function decorValide(q) {
+  return !!q && Object.prototype.hasOwnProperty.call(TERRAIN_THEMES, q.theme) && !TERRAIN_THEMES[q.theme].hidden
+    && Number.isInteger(q.seed) && q.seed > 0 && q.seed <= 1e6;
+}
+// Même tracé + même thème + même graine = même décor, quel que soit ce qui était affiché avant.
+function poserDecor(track, theme, seed) {
+  _hasardLibre = Math.random;
+  try { withSeed(seed, () => generateRandomCircuit({ track, themes: [theme], silent: true })); }
+  finally { _hasardLibre = null; }
+  // Le départ d'une course refait objets puis route, et l'un retouche un peu l'autre (terrasses des maisons) :
+  // on répète jusqu'à ce que plus rien ne bouge, pour qu'essayer le circuit ne le change pas.
+  for (let i = 0, avant = null, e; i < 6 && (e = empreinte(buildSaveData())) !== avant; i++) {
+    avant = e;
+    rebuildInstances();
+    rebuildRoad();
+  }
+  noterDecor(theme, seed);
+}
+function noterDecor(theme, seed) { _decors.set(empreinte(buildSaveData()), { theme, seed }); }
+
 function buildSaveData() {
   const N = vertCount;
   const heightsQ = new Array(N);
@@ -8704,7 +8738,7 @@ function buildSaveData() {
     w1Q[i] = Math.round(w1Attr.array[i] * 255);
     w2Q[i] = Math.round(w2Attr.array[i] * 255);
   }
-  return {
+  const data = {
     version: 5,
     size: TERRAIN_SIZE, resolution: TERRAIN_RES,
     // Compact encodings (see version 5 schema below). Older "version 4"
@@ -8736,6 +8770,9 @@ function buildSaveData() {
     // Temps Auteur gardé seulement s'il correspond au tracé actuel.
     medals: { authorMs: validAuthorMs(), sig: validAuthorMs() != null ? state.medals.sig : null, pct: { ...state.medals.pct } },
   };
+  const decor = _decors.get(empreinte(data));
+  if (decor) data.decor = decor;
+  return data;
 }
 
 // Forme minimale d'un circuit (fichier importé, réseau, sauvegarde) : évite
@@ -8910,6 +8947,7 @@ function applySaveData(data) {
 
   rebuildBackdrop();
   updateStatInfo();
+  if (decorValide(data.decor)) noterDecor(data.decor.theme, data.decor.seed);
   return true;
 }
 
@@ -11018,7 +11056,7 @@ function renderCircuitsList() {
     on('play', () => openPreRace(id));
     on('edit', () => editUnifiedCircuit(id));
     on('duplicate', async () => { await duplicateUnifiedCircuit(id); });
-    on('share', () => shareUnifiedCircuit(id));
+    on('share', e => shareUnifiedCircuit(id, e.currentTarget));
     on('delete', () => {
       const name = el.querySelector('.circuit-card-name').textContent;
       showConfirm(
@@ -11058,15 +11096,129 @@ function renderCircuitsList() {
   });
 }
 
-// Partager : le fichier du circuit, à renvoyer à un ami (il fait « Importer »).
-async function shareUnifiedCircuit(id) {
+// ── Partager : un lien qui contient le circuit ──
+// Celui qui l'ouvre a le circuit enregistré dans « Mes circuits ». Décor posé par le jeu : le lien
+// ne porte que les blocs, le thème et la graine. Sinon tout le terrain, si ça tient ; à défaut, le fichier.
+const LIEN_MAX = 6000, LIEN_SITE = 'https://mrjiop96.github.io/chicane/';
+const cleLien = code => { let h = 5381; for (let i = 0; i < code.length; i++) h = (Math.imul(h, 33) ^ code.charCodeAt(i)) >>> 0; return code.length + '-' + h.toString(36); };
+
+function circuitPourLien(nom, d) {
+  if (!decorValide(d.decor) || !d.road.pieces || !d.road.closed) {
+    const { records, decor, ...reste } = d;
+    return { v: 1, n: nom, d: reste };
+  }
+  const r = d.road;
+  return { v: 1, n: nom, p: r.pieces, t: d.decor.theme, g: d.decor.seed, z: d.size, l: r.lapTarget, c: r.checkpointCount,
+    b: r.barriersEnabled ? 1 : 0, k: r.tension, m: d.medals };
+}
+
+// Retient de quel lien vient un circuit : le rouvrir ne le recopie pas.
+function marquerLien(id, cle) {
+  const liste = loadUnifiedCircuits(), c = liste.find(x => x.id === id);
+  if (!c) return;
+  c.lien = cle;
+  if (isDiskMode()) writeDiskIndex(liste); else writeStoredCircuits(liste);
+}
+
+async function shareUnifiedCircuit(id, btn) {
   const c = loadUnifiedCircuits().find(c => c.id === id);
   if (!c) return;
-  try {
-    downloadCircuitData(c.name, isDiskMode() ? await diskReadCircuit(c.file) : c.data);
-  } catch (e) {
-    showInfo('Partage impossible', e.message || String(e));
+  let data;
+  try { data = isDiskMode() ? await diskReadCircuit(c.file) : c.data; }
+  catch (e) { showInfo('Partage impossible', e.message || String(e)); return; }
+  let code = null;
+  try { code = await ecrireLien(circuitPourLien(c.name, data)); } catch (e) { console.warn('Lien impossible :', e); }
+  if (!code || code.length > LIEN_MAX) {
+    downloadCircuitData(c.name, data);
+    showInfo('Trop gros pour un lien', 'Le fichier du circuit vient d\'être téléchargé : envoie-le, ton ami fera « Importer un circuit reçu ».'
+      + (data.road?.pieces ? ' Pour avoir un lien : « Modifier », choisis un décor, puis enregistre.' : ''));
+    return;
   }
+  marquerLien(id, cleLien(code));
+  const url = (window.__TAURI_INTERNALS__ ? LIEN_SITE : location.origin + location.pathname) + '#circuit=' + code;
+  if (navigator.share && matchMedia('(pointer: coarse)').matches) {
+    try { await navigator.share({ title: 'Chicane', text: 'Essaie mon circuit « ' + c.name + ' » !', url }); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  try {
+    await navigator.clipboard.writeText(url);
+    btn.textContent = 'Lien copié !';
+    setTimeout(() => { btn.textContent = 'Partager'; }, 1800);
+  } catch (_) { showInfo('Copie ce lien', url); }
+}
+
+// Reconstruit dans la scène le circuit reçu. Renvoie false s'il est illisible.
+function poserCircuitRecu(q) {
+  const entier = (v, min, max, defaut) => Number.isInteger(v) && v >= min && v <= max ? v : defaut;
+  if (q.d) {
+    const d = q.d, r = d.road;
+    if (!isValidCircuitData(d) || d.resolution !== TERRAIN_RES || !r || r.points.length < 2) return false;
+    if (![d.heightsQ, d.weights1Q, d.weights2Q].every(t => Array.isArray(t) && t.every(_finite))) return false;
+    r.lapTarget = entier(r.lapTarget, 1, 50, 3);
+    r.checkpointCount = entier(r.checkpointCount, 3, 30, 5);
+    r.tension = _finite(r.tension) && r.tension >= 0 && r.tension <= 1 ? r.tension : 0.5;
+    r.segmentTypes = Array.isArray(r.segmentTypes) ? r.segmentTypes.slice(0, 500).map(t => t === 'bridge' ? 'bridge' : 'normal') : [];
+    if (!applySaveData(d)) return false;
+    // Ouvrir un circuit recreuse un peu le sol sous la route : on enregistre celui d'origine.
+    for (let i = 0; i < vertCount; i++) posAttr.array[i*3+1] = d.heightsQ[i] / 1000;
+    posAttr.needsUpdate = true;
+    return true;
+  }
+  const blocs = typeof q.p === 'string' ? parsePieces(q.p.slice(0, 2000)).slice(0, 200) : [];
+  if (blocs.length < 4 || !decorValide({ theme: q.t, seed: q.g }) || !_finite(q.z) || q.z < 80 || q.z > 1000) return false;
+  setTerrainSize(q.z);
+  state.roadTension = _finite(q.k) && q.k >= 0 && q.k <= 1 ? q.k : state.roadTension;
+  builder.origin = null;
+  const t = buildTrack(blocs, builderOrigin(), true);
+  t.pieces = blocs;
+  poserDecor(t, q.t, q.g);
+  state.lapTarget = entier(q.l, 1, 50, 3);
+  state.checkpointCount = entier(q.c, 3, 30, state.checkpointCount);
+  state.barriersEnabled = !!q.b;
+  state.medals = sanitizeMedals(q.m);
+  return true;
+}
+
+async function recevoirCircuit() {
+  const m = location.hash.match(/^#circuit=([\w-]*)/);
+  if (!m) return;
+  history.replaceState(null, '', location.pathname + location.search);   // un rechargement ne le redemande pas
+  const rate = () => showInfo('Lien illisible', 'Ce lien de circuit est incomplet ou abîmé : demande à ton ami de te le renvoyer.');
+  let q;
+  try { q = await lireLien(m[1]); } catch (_) { return rate(); }
+  if (!q || typeof q !== 'object' || q.v !== 1) return rate();
+  const base = cleanName(q.n, 60) || 'Circuit reçu', cle = cleLien(m[1]);
+  await loadDirHandle();
+  const montrer = id => { state.circuitsListMode = 'play'; openPreRace(id); openModal('circuitsModal'); };
+  const deja = loadUnifiedCircuits().find(c => c.lien === cle);
+  if (deja) return montrer(deja.id);
+  const garder = () => {
+    $('loadVeilName').textContent = base;
+    $('loadVeil').style.backgroundImage = '';
+    $('loadVeil').style.display = 'flex';
+    setTimeout(async () => {
+      const brouillon = localStorage.getItem(AUTOSAVE_KEY);      // enregistrer l'efface : on le remet
+      try {
+        if (!poserCircuitRecu(q)) return rate();
+        const pris = new Set(loadUnifiedCircuits().map(c => c.name));
+        let nom = base, i = 2;
+        while (pris.has(nom)) nom = base + ' (' + (i++) + ')';
+        if (!await saveCurrentCircuit(nom)) return;
+        const id = state.currentCircuitId;
+        marquerLien(id, cle);
+        montrer(id);
+        flashBanner('CIRCUIT ENREGISTRÉ', '#3fb950');
+      } catch (e) { console.warn('Circuit reçu illisible :', e); rate(); }
+      finally {
+        try { if (brouillon) localStorage.setItem(AUTOSAVE_KEY, brouillon); } catch (_) {}
+        _autosaveDirty = false;
+        $('loadVeil').style.display = 'none';
+      }
+    }, 60);
+  };
+  // Dossier du disque : le navigateur n'autorise l'écriture qu'après un clic.
+  if (isDiskMode()) showConfirm('Circuit reçu', `« ${base} » va être ajouté à tes circuits.`, garder, 'Enregistrer');
+  else garder();
 }
 
 // Open a circuit and immediately enter play (race) mode
@@ -11468,13 +11620,24 @@ function withSeed(seed, fn) {
   try { return fn(); } finally { Math.random = native; }
 }
 
+// Three.js tire au hasard un identifiant par objet créé : vider la scène ou refaire la route décalerait
+// la suite selon ce qui était affiché. Ces étapes-là passent donc hors graine, pour les décors posés par
+// poserDecor seulement (les circuits officiels gardent leur tirage).
+let _hasardLibre = null;
+function horsGraine(fn) {
+  if (!_hasardLibre) return fn();
+  const graine = Math.random;
+  Math.random = _hasardLibre;
+  try { return fn(); } finally { Math.random = graine; }
+}
+
 // opts.track = tracé en blocs déjà construit : on garde la route, on génère le décor autour.
 function generateRandomCircuit(opts = {}) {
   const shape = opts.shape || 'loop';
   _lastGenWasFigure8 = (shape === 'figure8');
   const track = opts.track || null;
   if (!opts.silent) beginUndoTransaction();
-  startBlankCircuit();
+  horsGraine(() => startBlankCircuit());
   _lastGenWasFigure8 = (shape === 'figure8');
 
   // ── Résolution du MÉLANGE de thèmes ──────────────────────────────────────
@@ -11545,8 +11708,7 @@ function generateRandomCircuit(opts = {}) {
   const _waterThemes = themeObjs.filter(t => t.water && t.water.enabled);
   const _anyWater = _waterThemes.length > 0;
   const _waterLevel = _anyWater ? Math.min(..._waterThemes.map(t => t.water.level)) : -0.5;
-  if (_anyWater) { setWaterEnabled(true); setWaterLevel(_waterLevel); }
-  else setWaterEnabled(false);
+  horsGraine(() => { if (_anyWater) { setWaterEnabled(true); setWaterLevel(_waterLevel); } else setWaterEnabled(false); });
 
   // 1) Reliefs (collines) — nombre = moyenne des thèmes ; chaque colline prend la
   //    hauteur/rayon du thème de SA zone (alpin = hautes, karting = quasi plates…).
@@ -11848,7 +12010,7 @@ function generateRandomCircuit(opts = {}) {
   }
 
   // 4) Objects — theme-driven palettes + densities
-  rebuildRoad();
+  horsGraine(rebuildRoad);
   // Distance MINIMALE au-delà du BORD de la route (et non du centre) : on ajoute
   // la demi-largeur → évolue automatiquement avec la largeur de piste, donc plus
   // d'objets qui débordent sur l'asphalte quand la route est large.
@@ -12954,7 +13116,8 @@ function builderDress(theme) {
   const id = state.currentCircuitId;
   beginUndoTransaction();
   const before = _undoBaseline;
-  generateRandomCircuit({ track: t, themes: [theme], silent: true });
+  const seed = 1 + Math.floor(Math.random() * 1e6);
+  poserDecor(t, theme, seed);
   state.currentCircuitId = id;
   _undoBaseline = before;
   commitUndoTransaction();
@@ -14633,3 +14796,7 @@ requestAnimationFrame(() => {
   const code = cleanCode(raw);
   openMultiModal('join', code, MULTI_CODE_RE.test(code) ? '' : "Ce lien d'invitation est incomplet : demande le code à ton pote.");
 })();
+
+// Circuit reçu par un lien (#circuit=…), à l'ouverture ou collé dans un onglet déjà ouvert.
+recevoirCircuit();
+window.addEventListener('hashchange', () => { if (location.hash.startsWith('#circuit=')) location.reload(); });
