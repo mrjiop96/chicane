@@ -2445,7 +2445,7 @@ function buildRoadEdgesAndKerbs() {
       kg.setAttribute('color', new THREE.Float32BufferAttribute(kCol, 3));
       kg.setIndex(kIdx); kg.computeVertexNormals();
       const km = new THREE.MeshStandardMaterial({
-        vertexColors: true, roughness: 0.55, metalness: 0.0, side: THREE.DoubleSide,
+        vertexColors: true, roughness: 1, metalness: 0.0, envMapIntensity: 0, side: THREE.DoubleSide,      // mat : le reflet du ciel rendait le rouge rose
         polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
       });
       roadKerbs = new THREE.Mesh(kg, km); roadKerbs.renderOrder = 8; roadKerbs.receiveShadow = true; scene.add(roadKerbs);
@@ -6185,8 +6185,7 @@ const GameAudio = (function () {
     o.connect(g).connect(bus.fx); n.connect(f).connect(h).connect(bus.fx); o.start(t); o.stop(t + 0.26); n.start(t, Math.random() * 2); n.stop(t + 0.2);
   }
   // Souffle montant en passant sur une plaque turbo.
-  // Menus, comme dans les jeux de console : une note ronde et discrète au survol, deux qui montent pour valider, deux qui descendent
-  // pour revenir. Timbre de marimba : un son pur, plus une pointe aiguë très brève qui donne l'attaque.
+  // Menus : une seule note, très douce, quand la souris passe sur quelque chose qui se clique. Rien au clic.
   let _lsv = 0, bruits = true;
   try { bruits = localStorage.getItem('terrain-editor:bruitsMenus') !== '0'; } catch (_) {}
   const majBruits = () => { const b = $('startBruitsBtn'); b.setAttribute('aria-pressed', bruits); b.title = 'Bruits des menus : ' + (bruits ? 'activés' : 'coupés'); };
@@ -6194,38 +6193,27 @@ const GameAudio = (function () {
   $('startBruitsBtn').addEventListener('click', () => {
     bruits = !bruits; majBruits();
     try { localStorage.setItem('terrain-editor:bruitsMenus', bruits ? '1' : '0'); } catch (_) {}
-    menu('valide');                                    // on entend tout de suite qu'ils sont revenus
   });
-  function note(hz, quand, vol, dur) {
-    const t = ctx.currentTime + quand;
-    for (const [k, v, d] of [[1, vol, dur], [3.95, vol * 0.22, dur * 0.22]]) {
-      const o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = hz * k;
-      g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(v, t + 0.004); g.gain.exponentialRampToValueAtTime(0.0002, t + d);
-      o.connect(g).connect(bus.fx); o.start(t); o.stop(t + d + 0.01);
-    }
-  }
-  function menu(genre) {
+  function survol() {
     const t = performance.now(), u = navigator.userActivation;
-    if (!bruits || !prefs.on || (genre === 'survol' && t - _lsv < 50) || (u && !u.hasBeenActive) || !ensure()) return;      // le navigateur interdit tout son avant le premier clic
+    if (!bruits || !prefs.on || t - _lsv < 50 || (u && !u.hasBeenActive) || !ensure()) return;      // le navigateur interdit tout son avant le premier clic
     _lsv = t;
-    if (ctx.state !== 'running') { ctx.resume(); if (genre === 'survol') return; }
-    if (genre === 'survol') note(784, 0, 0.13, 0.09);
-    else if (genre === 'valide') { note(784, 0, 0.24, 0.12); note(1175, 0.07, 0.26, 0.24); }
-    else { note(784, 0, 0.2, 0.11); note(523, 0.07, 0.22, 0.2); }
+    if (ctx.state !== 'running') { ctx.resume(); return; }
+    const d = ctx.currentTime, o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = 784;
+    g.gain.setValueAtTime(0, d); g.gain.linearRampToValueAtTime(0.06, d + 0.01); g.gain.exponentialRampToValueAtTime(0.0002, d + 0.08);
+    o.connect(g).connect(bus.fx); o.start(d); o.stop(d + 0.09);
   }
   const enCourse = () => state.testMode && !_paused && $('raceEndModal').style.display === 'none';
   // Tout ce qui se clique ou se règle, même un circuit encore fermé.
   const bouton = x => x.closest?.('button, a[href], select, summary, input, label:has(input), [role="button"], [data-camp]') || (x instanceof Element && getComputedStyle(x).cursor === 'pointer' ? x : null);
+  let sx = -1, sy = -1;
+  document.addEventListener('pointermove', e => { sx = e.clientX; sy = e.clientY; }, { capture: true, passive: true });
   document.addEventListener('pointerover', e => {
-    if (e.pointerType !== 'mouse' || e.buttons || enCourse()) return;
+    const bouge = e.clientX !== sx || e.clientY !== sy; sx = e.clientX; sy = e.clientY;
+    if (e.pointerType !== 'mouse' || e.buttons || enCourse() || !bouge) return;      // souris immobile : c'est la page qui s'est redessinée dessous
     const el = bouton(e.target);
-    if (el && !el.contains(e.relatedTarget)) menu('survol');
+    if (el && !el.contains(e.relatedTarget)) survol();
   });
-  document.addEventListener('click', e => {
-    const el = e.isTrusted && !enCourse() && bouton(e.target);
-    if (!el || el.disabled || el.id === 'startBruitsBtn' || el.matches('select, input, label')) return;
-    menu(el.matches('.modal-x, .multi-back, .shortcuts-close') || /quit|exit|lobbybtn/i.test(el.id) ? 'retour' : 'valide');
-  }, true);
   function boost(force = 1) {
     if (!prefs.on || !ensure() || !ambSrc) return;
     const t = ctx.currentTime, n = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
@@ -12016,6 +12004,11 @@ function generateRandomCircuit(opts = {}) {
     }
   }
 
+  const tropPentu = (x, z, r) => {
+    const h = sampleTerrainHeight(x, z); let route = 1e9, d2 = 1e9;
+    for (const s of splineSamples) { const d = (s.x - x) ** 2 + (s.z - z) ** 2; if (d < d2) { d2 = d; route = s.y; } }
+    return h - route > 9 || [0, 1, 2, 3, 4, 5, 6, 7].some(k => Math.abs(sampleTerrainHeight(x + Math.cos(k * 0.785) * r, z + Math.sin(k * 0.785) * r) - h) > r * 0.55);
+  };
   // 5) Villages (medium + large maps) — clusters of maisons + rochers
   if (TERRAIN_SIZE >= 150) {
     const numVillages = TERRAIN_SIZE >= 300
@@ -12040,7 +12033,9 @@ function generateRandomCircuit(opts = {}) {
         const def = OBJECT_DEFS[type], scale = (0.9 + Math.random() * 0.4) * (type === 'house' ? (big ? 2.3 : 1) : (big ? 1.4 : 0.6));
         const R = def.terrace * scale;
         if (big && (tooCloseToRoad(hx, hz, R * 1.6 + 1.5) || objectInstances.some(o => OBJECT_DEFS[o.type].terrace && Math.hypot(o.x - hx, o.z - hz) < R + OBJECT_DEFS[o.type].terrace * o.scale))) continue;
-        objectInstances.push({ type, x: hx, z: hz, scale, rotY: Math.random() * Math.PI * 2 });
+        const rotY = Math.random() * Math.PI * 2;
+        if (big && tropPentu(hx, hz, R * 1.6)) continue;      // pas de maison à flanc ou au sommet d'une montagne
+        objectInstances.push({ type, x: hx, z: hz, scale, rotY });
       }
       for (let r = 0; r < 3; r++) {
         const rx = vx + (Math.random() * 2 - 1) * 14;
