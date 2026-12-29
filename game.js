@@ -6986,7 +6986,7 @@ function updateAIVisual(ai, dt) {
 
 // Ligne de course et vitesses, calculées une fois par circuit, sens et météo.
 function ligneCourse() {
-  const R = route(), T = aiState.totalLen, cle = [T, splineSamples.length, state.raceReverse, R.cote, R.frein, state.roadWidth].join();
+  const R = route(), T = aiState.totalLen, cle = [T, splineSamples.length, state.raceReverse, R.cote, R.frein, state.roadWidth, ...state.pads.map(q => q.x)].join();
   if (aiState.ligne && aiState.ligne.cle === cle) return aiState.ligne;
   const n = Math.max(8, Math.round(T / 2)), ds = T / n, pts = Array.from({ length: n }, (_, i) => samplePath(i * ds)), demi = Math.max(0.3, state.roadWidth * 0.5 - 1.05 * activeCarScale - 0.3);
   // Cap moyenné : la spline est faite de petits segments droits.
@@ -6994,7 +6994,9 @@ function ligneCourse() {
   pts.forEach((p, i) => { p.heading = cap[i]; });
   const off = ligneDeCourse(pts, state.roadClosed, demi), { v, c } = vitessesDeCourse(pts, off, state.roadClosed, ds, car.latGrip * R.cote * 0.86, 0.75 * car.brake * R.frein, 80);
   const lire = (L, s) => { const x = s / ds, i = Math.floor(x), f = x - i, w = q => state.roadClosed ? ((q % n) + n) % n : Math.max(0, Math.min(n - 1, q)); return L[w(i)] * (1 - f) + L[w(i + 1)] * f; };
-  return aiState.ligne = { cle, demi, off: s => lire(off, s), v: s => lire(v, s), c: s => lire(c, s) };
+  // Bandes de boost : où elles sont le long du tracé, et de quel côté.
+  const bandes = state.pads.map(q => { let k = 0, m = 1e9; pts.forEach((p, i) => { const d = Math.hypot(p.x - q.x, p.z - q.z); if (d < m) { m = d; k = i; } }); const p = pts[k]; return { s: k * ds, lat: (q.x - p.x) * Math.cos(p.heading) - (q.z - p.z) * Math.sin(p.heading) }; });
+  return aiState.ligne = { cle, demi, bandes, off: s => lire(off, s), v: s => lire(v, s), c: s => lire(c, s) };
 }
 
 // Où est le joueur sur le tracé, vu par les adversaires.
@@ -7025,7 +7027,7 @@ function updateAI(ai, dt) {
 
   // ── Ce que le pilote veut : sa ligne, à la limite de l'adhérence, et à fond partout ailleurs ──
   const niveau = aiPace() * ai.talent * rubber, booste = ai.elan > 0 || ai.padTime > 0;
-  const vMax = car.maxSpeed * R.vmax * grip * (0.4 + 0.6 * Math.min(1.12, niveau)) * (ai.padTime > 0 ? 1.38 : ai.elan > 0 ? 1.2 : 1);
+  const vMax = car.maxSpeed * R.vmax * grip * (0.4 + 0.6 * Math.min(state.aiDifficulty === 'impossible' ? 1.3 : 1.12, niveau)) * (ai.padTime > 0 ? 1.38 : ai.elan > 0 ? 1.2 : 1);
   let vise = Math.min(vMax, L.v(ai.arc + ai.speed * 0.06) * niveau * grip);
   let but = L.off(ai.arc + ai.speed * 0.35) + Math.sin(ai.arc * 0.021 + ai.phase) * 0.15;
 
@@ -7074,11 +7076,16 @@ function updateAI(ai, dt) {
   }
   // Côte à côte : il laisse la place.
   for (const o of autres) if (Math.abs(ecart(o)) < long + 0.8) but = ai.lateral > o.lateral ? Math.max(but, o.lateral + larg + 0.3) : Math.min(but, o.lateral - larg - 0.3);
+  // Impossible : il va chercher chaque bande de boost.
+  if (state.aiDifficulty === 'impossible') for (const q of L.bandes) {
+    let d = q.s - ai.arc; if (state.roadClosed) d = ((d % T) + T) % T;
+    if (d < 12 + ai.speed * 1.2) but = Math.max(q.lat - 1.9, Math.min(q.lat + 1.9, but));
+  }
   but = Math.max(-L.demi, Math.min(L.demi, but));
 
   // Accélération / freinage calqués sur la voiture du joueur ; après l'arrivée, il finit en roue libre.
   if (ai.finished) vise = Math.min(vise, 14);
-  const push = car.accel * R.gaz * grip * (booste ? 2.1 : 1) * Math.max(0, 1 - (ai.speed / vMax) ** 2);
+  const push = car.accel * (state.aiDifficulty === 'impossible' ? 1.2 : 1) * R.gaz * grip * (booste ? 2.1 : 1) * Math.max(0, 1 - (ai.speed / vMax) ** 2);
   const avant = ai.speed;
   if (ai.speed < vise) ai.speed = Math.min(vise, ai.speed + push * dt);
   else ai.speed = Math.max(vise, ai.speed - (car.brake || 28) * R.frein * grip * dt);
@@ -7298,7 +7305,7 @@ function choisirDifficulte(d) {
   document.querySelectorAll('[data-diff]').forEach(x => x.classList.toggle('active', x.dataset.diff === d));
 }
 // Niveau des adversaires : part de ce que la voiture sait faire (même moteur, mêmes boosts que le joueur).
-const DIFF_MULT = { facile: 0.84, difficile: 1.16, impossible: 1.3 };
+const DIFF_MULT = { facile: 0.84, difficile: 1.16, impossible: 1.36 };
 // Mode Histoire, en Facile : adversaires plus tranquilles sur les premiers circuits.
 function aiPace() {
   const i = CAMPAIGN.findIndex(c => 'camp:' + c.id === state.currentCircuitId);
