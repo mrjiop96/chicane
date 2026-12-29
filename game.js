@@ -1,10 +1,11 @@
 import { PIECES, buildTrack, parsePieces, trackBounds, trackLength, checkTrack, trackSVG } from './pieces.js';
-import { CAMPAIGN, CAMPAIGN_SIZE, OPEN_AT_START } from './campaign.js';
+import { CAMPAIGN, CAMPAIGN_SIZE, NIVEAUX, OPEN_AT_START } from './campaign.js';
 import { SAMPLES } from './audio-data.js';
 import { creerMoteur, creerConduite, reglerMoteur, MOTEURS, bruit } from './moteur-son.js';
 import { VOITURE } from './voiture3d.js';
 import { DECOR } from './decor3d.js';
 import { creerRendu } from './rendu.js';
+import { ligneDeCourse, vitessesDeCourse } from './pilotes.js';
 import { creerMeteo, METEO, ROUTE_SECHE } from './meteo.js';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -2746,7 +2747,7 @@ function rebuildRoad() {
   const lineMat = new THREE.MeshBasicMaterial({
     color: circuitStyle().dash,
     side: THREE.DoubleSide,
-    transparent: false,
+    transparent: false, depthWrite: false,      // la bande turbo la recouvre
     polygonOffset: true,
     polygonOffsetFactor: -8,
     polygonOffsetUnits: -8,
@@ -3887,23 +3888,47 @@ const car = {
   spawnHeading: 0,
   // tuning
   maxSpeed: 38,          // ≈ 137 km/h
-  accel: 21,
-  brake: 42,
+  accel: 16,
+  brake: 32,
   reverseAccel: 14,
-  latGrip: 45,           // accélération latérale max : plus haut = tourne plus serré à fond
+  latGrip: 34,           // accélération latérale max : plus haut = tourne plus serré à fond
+  volant: 5.5,           // vitesse du volant
+  volantVite: 0.25,      // de combien il s'alourdit à pleine vitesse
+  inertie: 9,            // promptitude à pivoter : plus bas = voiture plus lourde
+  derive: 0.10,          // angle pris par la caisse en virage appuyé (rad)
+  deriveVit: 5,          // vitesse à laquelle l'arrière se place et revient
+  masse: 0.7,            // transfert de poids : freiner ou accélérer en virage prend sur l'adhérence et fait bouger l'arrière
+  freineVirage: 4,       // vitesse perdue en virage à la limite (m/s²)
+  freineDrift: 5.5,      // vitesse perdue en dérapage
+  driftMax: 1.3,         // virage en dérapage, par rapport à l'adhérence
+  tangage: 0.035,        // la caisse plonge au freinage et se cabre à l'accélération (visuel)
+  roulis: 0.095,         // la caisse penche en virage (visuel)
   minRadius: 5.5,        // rayon de braquage à basse vitesse (m)
   // état dynamique
   steer: 0,              // braquage lissé (−1..1)
+  appui: 0,              // poids vers l'avant (1 = gros freinage) ou vers l'arrière (−0,45 = pleine accélération)
   yawRate: 0,            // vitesse de rotation (rad/s), avec inertie
   vy: 0,                 // vitesse verticale (sauts)
   airborne: false,
   airTime: 0,
   padTime: 0,            // boost restant d'une plaque turbo
   drift: 0,              // sens du drift en cours (−1, 0, 1)
+  driftTemps: 0,         // depuis quand Espace est tenu en dérapage (s)
+  driftContre: 0,        // depuis quand on braque de l'autre côté (s)
+  pousX: 0, pousZ: 0,    // poussée reçue dans un choc entre voitures (m/s)
 };
 const CAR_GRAVITY = 21, POIDS_SAUT = 29;   // débris / voiture en l'air (plus lourde : sauts bas et courts)
+// Boost de dérapage, à la Mario Kart : plus on glisse, plus il est fort quand on relâche.
+// charge : secondes de glisse ; duree du boost (s) ; coup : vitesse donnée d'un coup (m/s)
+const TURBOS = [
+  { charge: 0.5, duree: 0.55, coup: 2 },
+  { charge: 1.1, duree: 0.9,  coup: 3.5 },
+  { charge: 1.8, duree: 1.3,  coup: 5 },
+];
+function niveauTurbo(charge) { let n = 0; while (n < TURBOS.length && charge >= TURBOS[n].charge) n++; return n; }   // 0 = rien, 3 = au maximum
 function resetCarDynamics() {
-  car.steer = car.yawRate = car.vy = car.airTime = car.padTime = car.drift = car._squash = car._squashV = 0;
+  car.pousX = car.pousZ = 0;
+  car.steer = car.appui = car.yawRate = car.vy = car.airTime = car.padTime = car.drift = car.driftTemps = car.driftContre = car._squash = car._squashV = 0;
   car.airborne = false;
   car._visRoll = 0;
 }
@@ -5176,6 +5201,7 @@ function _gpThumbStep() {
 // (Y close to terrain height) when a bridge segment runs over a hill.
 const ROAD_SURFACE = SURFACES.find(s => s.name === 'route');
 
+const HAUT_ROUTE = 0.125;     // dessus du bitume au-dessus de la ligne du tracé : les roues roulent dessus, pas dedans
 function probeGround(x, z, currentY = null) {
   const ty = sampleTerrainHeight(x, z);
   if (splineSamples.length < 2 || !roadMesh) {
@@ -5214,7 +5240,7 @@ function probeGround(x, z, currentY = null) {
       const dx = s.x - x, dz = s.z - z;
       const dXZ = dx*dx + dz*dz;
       if (dXZ > bd + tol) continue;                   // trop loin en XZ → ignore
-      const dy = Math.abs(s.y + 0.06 - currentY);
+      const dy = Math.abs(s.y + HAUT_ROUTE - currentY);
       if (dy < bestAltScore) { bestAltScore = dy; bestAlt = i; }
     }
     // N'écrase le choix XZ que si les deux brins sont à des hauteurs distinctes
@@ -5248,7 +5274,7 @@ function probeGround(x, z, currentY = null) {
   if (bestNb >= 0) {
     interpY = sCur.y * (1 - bestT) + splineSamples[bestNb].y * bestT;
   }
-  const roadY = interpY + 0.06;
+  const roadY = interpY + HAUT_ROUTE;
   // If we have current Y, choose whichever surface is closest in Y.
   // Below the bridge: pick terrain. Above: pick the road.
   if (currentY != null) {
@@ -5385,12 +5411,6 @@ function emitSkidmarks() {
   const rA = { x: rwx - perpX*hw, y: ry, z: rwz - perpZ*hw };
   const rB = { x: rwx + perpX*hw, y: ry, z: rwz + perpZ*hw };
 
-  // Étincelles : orange = petit turbo prêt, bleu = gros turbo prêt.
-  if (car.drift && car.driftCharge >= 0.45) {
-    const big = car.driftCharge >= 1.1, out = -Math.sign(car.drift);
-    for (const [wx, wz, wy] of [[lwx, lwz, ly], [rwx, rwz, ry]]) if (Math.random() < 0.7)
-      spawnDust(wx, wy + 0.1, wz, big ? [0.25, 0.75, 1] : [1, 0.62, 0.12], cs * out * 3 + (Math.random() - 0.5) * 3, 1.5 + Math.random() * 2, -sn * out * 3 + (Math.random() - 0.5) * 3, 0.28);
-  }
   // Fumée de drift — réutilise le pool de particules existant. On émet plus
   // densément à haute vitesse / handbrake tenu. Couleur gris-blanc cassé
   // (caoutchouc brûlé) qui s'élève en s'estompant. Fonctionne sur N'IMPORTE
@@ -5401,11 +5421,7 @@ function emitSkidmarks() {
   // Plus de fumée si handbrake actif, sinon proportionnel au drift visible
   const intensity = handbrake ? (0.6 + 0.4 * speedFac) : (driftFac * speedFac);
   if (intensity > 0.1) {
-    const smokeCol = [
-      0.97,
-      0.94,
-      0.90,
-    ];
+    const smokeCol = [0.97, 0.94, 0.90];
     // 1 ou 2 puffs par roue selon intensité. Test aléatoire pour adoucir.
     const puffsPerWheel = (intensity > 0.6 && Math.random() < intensity) ? 2 : 1;
     for (const [wx, wz, wy] of [[lwx, lwz, ly], [rwx, rwz, ry]]) {
@@ -5638,8 +5654,8 @@ function updateCheckpointHud() {
   el.textContent = done + '/' + total;
 }
 
-// Contact avec une glissière : la voiture se réaligne sur la piste et perd de la
-// vitesse selon l'angle d'impact, au lieu de s'arrêter net.
+// Contact avec un mur : la voiture perd de la vitesse selon l'angle et racle ; son nez n'est que peu dévié,
+// c'est au joueur de braquer pour repartir.
 let _wallT = 0;
 function slideAlongWall(tang) {
   const wall = Math.atan2(tang.x, tang.z);
@@ -5650,12 +5666,15 @@ function slideAlongWall(tang) {
   _wallT = now;
   // Le choc ne coûte de la vitesse qu'UNE fois ; ensuite on glisse le long du mur
   // avec un léger frottement (avant : freinage à chaque image → voiture collée).
-  if (Math.abs(Math.sin(off)) > 0.35) { car.drift = 0; car.driftCharge = 0; }
-  if (fresh) car.velocity *= 1 - Math.min(0.45, Math.abs(Math.sin(off)) * 0.6);
-  else if (Math.abs(car.velocity) > 12) car.velocity *= Math.exp(-dt * 0.7);
-  car.heading += off * (1 - Math.exp(-dt * 11));
+  // Frotter le mur ne coûte ni la charge ni le boost ; seul un choc presque de face les fait perdre.
+  const face = Math.abs(Math.sin(off));
+  if (fresh && face > 0.8) { car.drift = car.driftCharge = car.boostTime = 0; }
+  if (fresh) car.velocity *= 1 - Math.min(0.45, face * 0.6) * (car.boostTime > 0 ? 0.5 : 1);
+  else if (Math.abs(car.velocity) > 3) car.velocity *= Math.exp(-dt * (0.7 + 4 * face * face));      // de face, le mur retient ; en frottant, à peine
+  car.heading += off * (1 - Math.exp(-dt * 1.1));
   if (car.yawRate * off < 0) car.yawRate *= Math.exp(-dt * 14);   // braquer vers le mur ne replante pas la voiture
-  car.driftAngle *= Math.exp(-dt * 9);
+  else if (car.steer * off > 0) car.heading += Math.sign(off) * Math.min(Math.abs(off), Math.abs(car.steer) * 1.9 * dt);   // braquer pour repartir marche même presque à l'arrêt
+  car.driftAngle *= Math.exp(-dt * 3);
 }
 
 function enforceBarriers() {
@@ -5697,6 +5716,8 @@ function enforceBridgeRails() {
   const railLateral = halfW + 0.02;
   // Stop the car so its BODY stays on the deck (not just its center).
   const limit = Math.max(0.1, halfW - CAR_RADIUS);
+  const avant = (car._avX - s.x) * perpX + (car._avZ - s.z) * perpZ;
+  if (Math.abs(avant) > railLateral + 0.3) return;        // elle était déjà à côté du pont : on ne la tire pas dessus
   if (Math.abs(lateral) > limit) {
     const sign = Math.sign(lateral);
     const newLateral = sign * limit;
@@ -5834,7 +5855,7 @@ function respawnCar() {
       const d = dx*dx + dz*dz;
       if (d < bd) { bd = d; bj = i; }
     }
-    car.position.y = splineSamples[bj].y + 0.06;
+    car.position.y = splineSamples[bj].y + HAUT_ROUTE;
   } else {
     car.position.y = sampleTerrainHeight(car.position.x, car.position.z);
   }
@@ -5887,7 +5908,7 @@ function respawnAtStartKeepProgress() {
       const d = dx*dx + dz*dz;
       if (d < bd) { bd = d; bj = i; }
     }
-    car.position.y = splineSamples[bj].y + 0.06;
+    car.position.y = splineSamples[bj].y + HAUT_ROUTE;
   } else {
     car.position.y = sampleTerrainHeight(car.position.x, car.position.z);
   }
@@ -5947,7 +5968,7 @@ function respawnAtLastCheckpoint() {
     const d = dx*dx + dz*dz;
     if (d < bd) { bd = d; bj = i; }
   }
-  car.position.y = splineSamples[bj].y + 0.06;
+  car.position.y = splineSamples[bj].y + HAUT_ROUTE;
 
   car.group.position.copy(car.position);
   car.group.rotation.set(0, car.heading, 0);
@@ -6164,12 +6185,53 @@ const GameAudio = (function () {
     o.connect(g).connect(bus.fx); n.connect(f).connect(h).connect(bus.fx); o.start(t); o.stop(t + 0.26); n.start(t, Math.random() * 2); n.stop(t + 0.2);
   }
   // Souffle montant en passant sur une plaque turbo.
-  function boost() {
+  // Menus, comme dans les jeux de console : une note ronde et discrète au survol, deux qui montent pour valider, deux qui descendent
+  // pour revenir. Timbre de marimba : un son pur, plus une pointe aiguë très brève qui donne l'attaque.
+  let _lsv = 0, bruits = true;
+  try { bruits = localStorage.getItem('terrain-editor:bruitsMenus') !== '0'; } catch (_) {}
+  const majBruits = () => { const b = $('startBruitsBtn'); b.setAttribute('aria-pressed', bruits); b.title = 'Bruits des menus : ' + (bruits ? 'activés' : 'coupés'); };
+  majBruits();
+  $('startBruitsBtn').addEventListener('click', () => {
+    bruits = !bruits; majBruits();
+    try { localStorage.setItem('terrain-editor:bruitsMenus', bruits ? '1' : '0'); } catch (_) {}
+    menu('valide');                                    // on entend tout de suite qu'ils sont revenus
+  });
+  function note(hz, quand, vol, dur) {
+    const t = ctx.currentTime + quand;
+    for (const [k, v, d] of [[1, vol, dur], [3.95, vol * 0.22, dur * 0.22]]) {
+      const o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = hz * k;
+      g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(v, t + 0.004); g.gain.exponentialRampToValueAtTime(0.0002, t + d);
+      o.connect(g).connect(bus.fx); o.start(t); o.stop(t + d + 0.01);
+    }
+  }
+  function menu(genre) {
+    const t = performance.now(), u = navigator.userActivation;
+    if (!bruits || !prefs.on || (genre === 'survol' && t - _lsv < 50) || (u && !u.hasBeenActive) || !ensure()) return;      // le navigateur interdit tout son avant le premier clic
+    _lsv = t;
+    if (ctx.state !== 'running') { ctx.resume(); if (genre === 'survol') return; }
+    if (genre === 'survol') note(784, 0, 0.13, 0.09);
+    else if (genre === 'valide') { note(784, 0, 0.24, 0.12); note(1175, 0.07, 0.26, 0.24); }
+    else { note(784, 0, 0.2, 0.11); note(523, 0.07, 0.22, 0.2); }
+  }
+  const enCourse = () => state.testMode && !_paused && $('raceEndModal').style.display === 'none';
+  // Tout ce qui se clique ou se règle, même un circuit encore fermé.
+  const bouton = x => x.closest?.('button, a[href], select, summary, input, label:has(input), [role="button"], [data-camp]') || (x instanceof Element && getComputedStyle(x).cursor === 'pointer' ? x : null);
+  document.addEventListener('pointerover', e => {
+    if (e.pointerType !== 'mouse' || e.buttons || enCourse()) return;
+    const el = bouton(e.target);
+    if (el && !el.contains(e.relatedTarget)) menu('survol');
+  });
+  document.addEventListener('click', e => {
+    const el = e.isTrusted && !enCourse() && bouton(e.target);
+    if (!el || el.disabled || el.id === 'startBruitsBtn' || el.matches('select, input, label')) return;
+    menu(el.matches('.modal-x, .multi-back, .shortcuts-close') || /quit|exit|lobbybtn/i.test(el.id) ? 'retour' : 'valide');
+  }, true);
+  function boost(force = 1) {
     if (!prefs.on || !ensure() || !ambSrc) return;
     const t = ctx.currentTime, n = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
     n.buffer = ambSrc.buffer; f.type = 'bandpass'; f.Q.value = 1.4;
     f.frequency.setValueAtTime(300, t); f.frequency.exponentialRampToValueAtTime(1900, t + 0.35); f.frequency.exponentialRampToValueAtTime(500, t + 0.9);
-    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.7, t + 0.12); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.7 * force, t + 0.12); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
     n.connect(f).connect(g).connect(bus.fx); n.start(t); n.stop(t + 1);
   }
   function sample(name, opts) { opts = opts || {}; play(name, opts.vol, opts.rate); }
@@ -6276,7 +6338,7 @@ function updateCar(dt) {
   const air = car.airborne;
 
   // Braquage : monte vite, revient encore plus vite au centre.
-  const steerSpeed = (steer === 0 || steer * car.steer < 0) ? 11 : 6.5;
+  const steerSpeed = ((steer === 0 || steer * car.steer < 0) ? 11 : car.volant) * (1 - car.volantVite * Math.min(1, Math.abs(car.velocity) / car.maxSpeed));
   car.steer += Math.max(-steerSpeed * dt, Math.min(steerSpeed * dt, steer - car.steer));
 
   const boosting = car.boostTime > 0 || car.padTime > 0;
@@ -6305,13 +6367,23 @@ function updateCar(dt) {
     car.velocity -= Math.sin(car.pitch) * 7 * dt;
   }
 
+  // Poids de la voiture : passe à l'avant quand on freine, à l'arrière quand on accélère, avec un petit retard.
+  const appui = air ? 0 : throttle < 0 && car.velocity > 0.5 ? -throttle : -0.45 * Math.max(0, throttle) * (1 - Math.min(1, speed / vMax) ** 2);
+  car.appui += (appui - car.appui) * (1 - Math.exp(-dt * 7));
+
   const dir = car.velocity >= 0 ? 1 : -1;
   const handbrake = (actionDown('handbrake') || _pad.handbrake || autopilot.hb) && speed > 5 && !air;
 
-  // ── Mini-turbo : charge en drift, boost au relâchement ──
-  if (car.drift && speed > 8) car.driftCharge = Math.min(2.0, car.driftCharge + dt);
+  // ── Mini-turbo : charge en drift (plus vite si on braque dedans), boost au relâchement ──
+  if (car.drift && speed > 12) car.driftCharge = Math.min(2.0, car.driftCharge + dt * (0.85 + 0.25 * Math.max(0, car.steer * car.drift)));
+  else if (car.drift || handbrake) car.driftCharge = Math.max(0, car.driftCharge - 3.5 * dt);      // tenu trop longtemps : plus d'élan, le boost s'en va
   if (car._wasHandbrake && !handbrake && !air) {
-    if (car.driftCharge >= 0.45) car.boostTime = car.driftCharge >= 1.1 ? 1.1 : 0.65;
+    const t = TURBOS[niveauTurbo(car.driftCharge) - 1];
+    if (t) {
+      car.boostTime = t.duree;
+      car.velocity = Math.max(car.velocity, Math.min(vMax * 1.2, car.velocity + t.coup));
+      GameAudio.boost(0.45 + t.duree * 0.4);
+    }
     car.driftCharge = 0;
   }
   if (speed < 4) car.driftCharge = 0;   // charge perdue si on ralentit trop
@@ -6322,17 +6394,24 @@ function updateCar(dt) {
   // Braquer dedans resserre, contre-braquer élargit, relâcher redresse.
   let course = car.heading - car.driftAngle;
   if (!air) {
+    if (!handbrake) car.driftTemps = car.driftContre = 0;
     if (!handbrake || speed < 7) car.drift = 0;
     else if (!car.drift) { if (Math.abs(car.steer) > 0.2 && speed > 9 && dir > 0) car.drift = Math.sign(car.steer); }
+    if (car.drift) {
+      car.driftTemps += dt; car.boostTime = 0;
+      // Contre-braquer un instant élargit ; insister fait passer la voiture de l'autre côté.
+      car.driftContre = car.steer * car.drift < -0.5 ? car.driftContre + dt : 0;
+      if (car.driftContre > 0.22) { car.drift = -car.drift; car.driftContre = 0; car.driftTemps = Math.min(car.driftTemps, 1); }      // la charge continue : on peut enchaîner gauche-droite
+    }
   }
   const into = car.steer * car.drift;                  // −1 contre-braque … 1 braque dedans
-  const latGrip = car.latGrip * R.cote * (0.45 + 0.55 * grip);
+  const latGrip = car.latGrip * R.cote * (0.45 + 0.55 * grip) * (car.drift ? 1 : 1 - 0.35 * car.masse * car.appui * car.appui);   // un pneu qui freine tourne moins bien
   const yawMax = Math.min(speed / car.minRadius, 2.6, latGrip / Math.max(1, speed));
   const trop = Math.max(0, Math.min(1, (Math.abs(car.steer) * Math.min(speed / car.minRadius, 2.6) * speed / latGrip - 1) / 2));   // 0 = ça tient, 1 = bien trop vite pour ce virage
   const yawTarget = air ? car.steer * 0.25
-    : car.drift ? car.drift * Math.min(2.4, latGrip * 1.8 / speed, speed * (into > 0 ? 0.046 + 0.022 * into : 0.046 + 0.030 * into))
+    : car.drift ? car.drift * Math.min(2.4, latGrip * car.driftMax / speed, speed * (into > 0 ? 0.046 + 0.022 * into : 0.046 + 0.030 * into))
     : car.steer * yawMax * dir;
-  car.yawRate += (yawTarget - car.yawRate) * (1 - Math.exp(-dt * (air ? 4 : 13 * R.mou)));
+  car.yawRate += (yawTarget - car.yawRate) * (1 - Math.exp(-dt * (air ? 4 : car.inertie * R.mou)));
   if (R.rafale && speed > 6) {                         // vent de côté : pousse la voiture et tire le volant
     const w = performance.now() / 1000, k = Math.max(0, Math.sin(w * 0.9) * Math.sin(w * 0.37 + 1) + 0.25 * Math.sin(w * 2.3)) * R.rafale * (Math.sin(w * 0.13) > 0 ? 1 : -1);
     car.position.x += Math.cos(car.heading) * k * dt; car.position.z -= Math.sin(car.heading) * k * dt; car.yawRate += k * 0.16 * dt;
@@ -6341,16 +6420,17 @@ function updateCar(dt) {
 
   const slipTarget = air ? car.driftAngle + car.steer * 0.9 * dt
     : car.drift ? car.drift * (0.42 + 0.22 * into) * Math.min(1, speed / 14)
-    : car.steer * (0.07 * Math.min(1, speed / 30) + R.glisse * trop * (throttle < 0 ? 1.25 : 0.6 + 0.4 * Math.max(0, throttle))) * (2 - grip);   // sol glissant : l'arrière part si on arrive trop vite
+    : car.steer * (car.derive * Math.min(1, speed / 30) + car.masse * (0.16 * Math.max(0, car.appui) * Math.min(1, speed / 20) + 0.15 * Math.max(0, -car.appui) * Math.max(0, 1 - Math.abs(speed - 14) / 10)) + R.glisse * trop * (throttle < 0 ? 1.25 : 0.6 + 0.4 * Math.max(0, throttle))) * (2 - grip);   // sol glissant : l'arrière part si on arrive trop vite
   if (air) car.driftAngle = Math.max(-0.5, Math.min(0.5, slipTarget));
   else {
-    const d = (slipTarget - car.driftAngle) * (1 - Math.exp(-dt * (car.drift ? 7.5 : 6 * (0.4 + 0.6 * R.mou))));
+    const d = (slipTarget - car.driftAngle) * (1 - Math.exp(-dt * (car.drift ? 7.5 : car.deriveVit * (0.4 + 0.6 * R.mou))));
     if (!car.drift) course -= d * 0.3;                 // en raccrochant, les roues tirent vers l'avant de la caisse
     car.driftAngle += d;
   }
   car.heading = course + car.driftAngle;
-  if (car.drift) car.velocity -= dir * 4.5 * Math.abs(car.driftAngle) * dt;
+  if (car.drift) car.velocity -= dir * (car.freineDrift * Math.abs(car.driftAngle) + Math.min(26, 22 * Math.max(0, car.driftTemps - 2.2))) * dt;   // tenu longtemps, ça freine de plus en plus
   else if (handbrake) car.velocity -= dir * 16 * R.frein * dt;   // tout droit : le frein à main freine
+  else if (!air) car.velocity -= dir * car.freineVirage * Math.min(1, Math.abs(car.yawRate) * speed / latGrip) ** 2 * dt;   // les pneus qui tournent freinent
 
   // ── Direction visuelle des roues avant ──
   // steer = +1 (Q/←) ⇒ rotation Y positive ⇒ roues qui tournent à gauche.
@@ -6374,8 +6454,10 @@ function updateCar(dt) {
   // Direction du cap (pour pitch/roll terrain)
   const fwdX = Math.sin(car.heading), fwdZ = Math.cos(car.heading);
 
-  car.position.x += movX * car.velocity * dt;
-  car.position.z += movZ * car.velocity * dt;
+  car._avX = car.position.x; car._avZ = car.position.z;      // de quel côté des murs elle était
+  car.position.x += (movX * car.velocity + car.pousX) * dt;
+  car.position.z += (movZ * car.velocity + car.pousZ) * dt;
+  { const k = Math.exp(-dt * 4.5); car.pousX *= k; car.pousZ *= k; }      // poussée reçue d'une autre voiture
 
   // Clamp to terrain bounds
   const lim = TERRAIN_SIZE / 2 - 1;
@@ -6448,14 +6530,14 @@ function updateCar(dt) {
   car.pitch += (targetPitch - car.pitch) * lerp;
   car.roll  += (targetRoll  - car.roll)  * lerp;
   // La caisse penche dans les virages (visuel seulement).
-  const lean = car.airborne ? 0 : car.yawRate * Math.min(1, speed / 25) * 0.075;
+  const lean = car.airborne ? 0 : car.yawRate * Math.min(1, speed / 25) * car.roulis;
   car._visRoll = (car._visRoll || 0) + (lean - (car._visRoll || 0)) * (1 - Math.exp(-dt * 7));
 
   // Apply to mesh (after every position/height correction this frame)
   car.group.position.copy(car.position);
   car.group.rotation.set(0, car.heading, 0);
   // Compose pitch + roll on top using a quaternion add
-  const tilt = new THREE.Quaternion().setFromEuler(new THREE.Euler(-car.pitch, car.heading, car.roll + (car._visRoll || 0), 'YXZ'));
+  const tilt = new THREE.Quaternion().setFromEuler(new THREE.Euler(-car.pitch + car.appui * car.tangage, car.heading, car.roll + (car._visRoll || 0), 'YXZ'));
   car.group.quaternion.copy(tilt);
   // Ressort de suspension : étirée en l'air, écrasée à la réception.
   car._squashV += (((car.airborne ? 0.05 : 0) - car._squash) * 260 - car._squashV * 27) * dt;
@@ -6708,7 +6790,7 @@ function buildOpponent(color, idx = 0, forceStyleKey = null, number = null, look
 }
 
 const aiState = {
-  cars: [],        // [{group, arc, lateral, speed, targetSpeed, color, name, lap, lapStartMs, bestLapMs, finished}]
+  cars: [],        // [{group, arc, lateral, speed, talent, color, name, lap, lapStartMs, bestLapMs, finished}]
   cumLen: null,    // cumulative arc-length per spline sample
   totalLen: 0,
 };
@@ -6772,7 +6854,7 @@ function initAIRace(count) {
     const i = aiState.cars.length;
     aiState.cars.push({
       group: buildOpponent(AI_COLORS[i % AI_COLORS.length], i),
-      arc: 0, lateral: 0, speed: 0, targetSpeed: 20,
+      arc: 0, lateral: 0, speed: 0,
       color: AI_COLORS[i % AI_COLORS.length],
       name: AI_NAMES[i % AI_NAMES.length],
       lap: 0, lapStartMs: 0, bestLapMs: null, finished: false,
@@ -6795,18 +6877,19 @@ function resetAIRace() {
   for (let i = 0; i < count; i++) {
     const ai = aiState.cars[i];
     // Staggered start behind the finish line, alternating sides — bornée à la route.
-    ai.arc = -3 - (i * 2.5);
-    ai.lateral = Math.max(-maxLat, Math.min(maxLat,
-      (i % 2 === 0 ? -1 : 1) * (0.55 + Math.floor(i / 2) * 0.7)));
-    // Couloir perso (−1..1) : un peu de variété sur les lignes droites.
-    ai.laneBias = (i % 2 === 0 ? -1 : 1) * (0.35 + (i % 3) * 0.22);
+    // Le joueur part au milieu : deux voitures à côté de lui, les autres une rangée derrière.
+    ai.arc = -3 - Math.floor(i / 2) * 4.5;
+    ai.lateral = Math.max(-maxLat, Math.min(maxLat, (i % 2 === 0 ? -1 : 1) * (i < 2 ? 2.3 : 1.2)));
     ai.speed = 0; ai.padTime = 0;
-    // Each AI gets a slightly different top speed for personality, scaled by difficulty
-    // Vitesses bien réparties entre les IA → pas de « train » : une clairement
-    // plus rapide, une plus lente, les autres entre les deux (+ bruit par course).
-    const lo = 28, hi = 33;
-    const frac = count > 1 ? i / (count - 1) : 0.5;
-    ai.targetSpeed = (lo + (hi - lo) * frac + (Math.random() * 2 - 1)) * diff;
+    // Caractère du pilote : réflexe au départ, assurance en virage, façon de doubler, erreurs.
+    ai.reflexe = 0.05 + Math.random() * 0.35;
+    ai.fougue = Math.random();
+    ai.phase = Math.random() * 6.28;
+    ai.faute = 10 + Math.random() * 25; ai.enFaute = 0;
+    ai.glisse = 0; ai.tGlisse = 0; ai.pause = 0; ai.elan = 0;
+    ai.latV = 0; ai.cote = null; ai.tCote = 0; ai.secoue = 0; ai._slip = 0; ai._lean = 0;
+    // Le dernier de la liste est le meilleur ; les autres un peu moins rapides, pour ne pas rouler en file.
+    ai.talent = 1 - (state.aiDifficulty === 'facile' ? 0.03 : 0.018) * (count - 1 - i) + (Math.random() - 0.5) * 0.012;
     ai.lap = 0;
     ai.lapStartMs = 0;
     ai.bestLapMs = null;
@@ -6835,7 +6918,7 @@ function updateAIVisual(ai, dt) {
   // Hauteur = celle de la ROUTE (la spline porte déjà la hauteur du tablier des
   // ponts), pas le terrain en dessous. Les IA suivent ainsi le pont au lieu de
   // le traverser.
-  let roadY = p.y + 0.06;
+  let roadY = p.y + HAUT_ROUTE;
   const aheadP  = samplePath(ai.arc + 1.2);
   const behindP = samplePath(ai.arc - 1.2);
   let pitch = (aheadP && behindP) ? Math.atan2(aheadP.y - behindP.y, 2.4) : 0;
@@ -6869,8 +6952,17 @@ function updateAIVisual(ai, dt) {
   ai._px = x; ai._pz = z;
 
   ai.group.position.set(x, roadY, z);
-  // Pas de roulis : la voiture reste à plat.
-  const tilt = new THREE.Quaternion().setFromEuler(new THREE.Euler(-pitch, yaw, 0, 'YXZ'));
+  // En virage appuyé l'arrière part un peu et la caisse penche ; elle plonge au freinage ; elle se dandine après un choc.
+  let vire = yaw - (ai._prevYaw == null ? yaw : ai._prevYaw); vire = Math.atan2(Math.sin(vire), Math.cos(vire)) / Math.max(dt, 0.004);
+  if (dt) {
+    const charge = Math.max(-1, Math.min(1, vire * ai.speed / (car.latGrip * route().cote)));
+    ai._slip = (ai._slip || 0) + ((ai.glisse ? ai.glisse * 0.45 : charge * Math.abs(charge) * 0.16) - (ai._slip || 0)) * (1 - Math.exp(-dt * 6));
+    if (Math.abs(ai._slip) > 0.25 && Math.random() < 0.6) for (const c of [-0.45, 0.45]) spawnDust(x + Math.cos(yaw) * c - Math.sin(yaw) * 0.7, roadY + 0.12, z - Math.sin(yaw) * c - Math.cos(yaw) * 0.7, [0.97, 0.94, 0.9], (Math.random() - 0.5) * 1.5, 1.4, (Math.random() - 0.5) * 1.5, 0.75);
+    ai._lean = (ai._lean || 0) + (Math.max(-2, Math.min(2, vire)) * Math.min(1, ai.speed / 25) * car.roulis - (ai._lean || 0)) * (1 - Math.exp(-dt * 7));
+    ai.secoue = (ai.secoue || 0) * Math.exp(-dt * 3.5);
+  }
+  const dandine = Math.sin(performance.now() * 0.02) * (ai.secoue || 0), plonge = -Math.max(-1, Math.min(0.45, (ai._acc || 0) / 30)) * car.tangage;
+  const tilt = new THREE.Quaternion().setFromEuler(new THREE.Euler(-pitch + plonge, yaw + (ai._slip || 0) + dandine, (ai._lean || 0) + dandine * 0.35, 'YXZ'));
   ai.group.quaternion.copy(tilt);
 
   // ── Animation des roues (comme la voiture du joueur) ──
@@ -6892,71 +6984,120 @@ function updateAIVisual(ai, dt) {
   ai._prevYaw = yaw;
 }
 
-// Courbure signée du tracé sur une fenêtre `look` mètres devant l'arc s
-// (radians de variation de cap). Le signe indique le sens du virage.
-function pathCurvature(s, look) {
-  const a = samplePath(s);
-  const b = samplePath(s + look);
-  if (!a || !b) return 0;
-  let dh = b.heading - a.heading;
-  while (dh >  Math.PI) dh -= 2 * Math.PI;
-  while (dh < -Math.PI) dh += 2 * Math.PI;
-  return dh;
+// Ligne de course et vitesses, calculées une fois par circuit, sens et météo.
+function ligneCourse() {
+  const R = route(), T = aiState.totalLen, cle = [T, splineSamples.length, state.raceReverse, R.cote, R.frein, state.roadWidth].join();
+  if (aiState.ligne && aiState.ligne.cle === cle) return aiState.ligne;
+  const n = Math.max(8, Math.round(T / 2)), ds = T / n, pts = Array.from({ length: n }, (_, i) => samplePath(i * ds)), demi = Math.max(0.3, state.roadWidth * 0.5 - 1.05 * activeCarScale - 0.3);
+  // Cap moyenné : la spline est faite de petits segments droits.
+  const cap = pts.map((p, i) => { const a = pts[state.roadClosed ? (i - 1 + n) % n : Math.max(0, i - 1)], c = pts[state.roadClosed ? (i + 1) % n : Math.min(n - 1, i + 1)]; return Math.atan2(c.x - a.x, c.z - a.z); });
+  pts.forEach((p, i) => { p.heading = cap[i]; });
+  const off = ligneDeCourse(pts, state.roadClosed, demi), { v, c } = vitessesDeCourse(pts, off, state.roadClosed, ds, car.latGrip * R.cote * 0.86, 0.75 * car.brake * R.frein, 80);
+  const lire = (L, s) => { const x = s / ds, i = Math.floor(x), f = x - i, w = q => state.roadClosed ? ((q % n) + n) % n : Math.max(0, Math.min(n - 1, q)); return L[w(i)] * (1 - f) + L[w(i + 1)] * f; };
+  return aiState.ligne = { cle, demi, off: s => lire(off, s), v: s => lire(v, s), c: s => lire(c, s) };
+}
+
+// Où est le joueur sur le tracé, vu par les adversaires.
+function reperer() {
+  const i = nearestSplineIdx(car.position.x, car.position.z, car.position.y), s = splineSamples[i], arc = (aiState.cumLen[i] || 0) * (state.raceReverse && state.roadClosed ? -1 : 1), p = samplePath(arc);
+  const dx = car.position.x - s.x, dz = car.position.z - s.z, j = aiState.joueur ??= {};
+  j.arc = arc; j.lateral = dx * Math.cos(p.heading) - dz * Math.sin(p.heading); j.speed = Math.max(0, car.velocity * Math.cos(car.heading - car.driftAngle - p.heading));
+  j.la = !race.finished && !car.airborne && Math.abs(j.lateral) < state.roadWidth && Math.abs(car.position.y - s.y) < 2.5;
+}
+function updateAdversaires(dt) {
+  if (!aiState.activeCount || !aiState.cumLen || state.countdownActive) return;
+  reperer();
+  for (let i = 0; i < aiState.activeCount; i++) updateAI(aiState.cars[i], dt);
 }
 
 function updateAI(ai, dt) {
-  if (ai.finished || !aiState.cumLen) return;
+  if (!aiState.cumLen) return;
   if (state.countdownActive) return; // wait for GO!
+  if (ai.reflexe > 0) { ai.reflexe -= dt; return; }
 
-  // Surface-aware target speed
   const pathPt = samplePath(ai.arc);
   if (!pathPt) return;
-  const ground = probeGround(pathPt.x, pathPt.z, pathPt.y + 0.06);
-  const grip = ground.surface.friction;
+  const grip = probeGround(pathPt.x, pathPt.z, pathPt.y + HAUT_ROUTE).surface.friction, R = route(), L = ligneCourse(), T = aiState.totalLen;
 
-  // ── Anticipation de virage : on regarde plus loin quand on va vite. ──
-  const lookDist = Math.max(8, ai.speed * 0.6);
-  const curve = pathCurvature(ai.arc, lookDist);     // rad sur lookDist mètres
-  const curveRate = Math.abs(curve) / lookDist;      // rad / mètre (serrage du virage)
-  // Vitesse de passage réelle d'un virage (même adhérence latérale que le joueur).
-  const R = route(), cornerV = Math.sqrt(car.latGrip * R.cote * 0.8 / Math.max(1e-4, curveRate));
-  // Élastique léger : la course reste serrée sans être truquée (±8 %).
+  // Élastique : celui qui est loin derrière le joueur se donne un peu plus, celui qui est loin devant lève à peine.
   let rubber = 1;
-  if (!multi.active && race.active) {
-    const gap = ai.arc - getPlayerProgress();
-    rubber = 1 - Math.max(-0.08, Math.min(0.08, gap / 700));
-  }
-  const target = Math.min(ai.targetSpeed * R.vmax * rubber, cornerV * aiPace()) * grip;
+  if (!multi.active && race.active && !race.finished) rubber = 1 - Math.max(-0.07, Math.min(state.aiDifficulty === 'facile' ? 0.04 : 0, (ai.arc - getPlayerProgress()) / 900));
 
-  // Accélération / freinage calqués sur TA voiture (mêmes car.accel / car.brake)
-  // → départ identique, plus de coup de boost au lancement.
-  const accelRate = (car.accel || 20) * R.gaz;
-  const brakeRate = (car.brake || 28) * R.frein;
-  if (ai.speed < target) {
-    ai.speed = Math.min(target, ai.speed + accelRate * grip * dt);
-  } else {
-    ai.speed = Math.max(target, ai.speed - brakeRate * grip * dt);
+  // ── Ce que le pilote veut : sa ligne, à la limite de l'adhérence, et à fond partout ailleurs ──
+  const niveau = aiPace() * ai.talent * rubber, booste = ai.elan > 0 || ai.padTime > 0;
+  const vMax = car.maxSpeed * R.vmax * grip * (0.4 + 0.6 * Math.min(1.12, niveau)) * (ai.padTime > 0 ? 1.38 : ai.elan > 0 ? 1.2 : 1);
+  let vise = Math.min(vMax, L.v(ai.arc + ai.speed * 0.06) * niveau * grip);
+  let but = L.off(ai.arc + ai.speed * 0.35) + Math.sin(ai.arc * 0.021 + ai.phase) * 0.15;
+
+  // Virage serré : il le prend en glisse, et repart avec un boost, comme le joueur.
+  const tourne = L.c(ai.arc + ai.speed * 0.12);
+  ai.pause -= dt; ai.elan -= dt;
+  if (!ai.glisse && ai.pause <= 0 && !ai._fly && ai.speed > 14 && Math.abs(tourne) > 0.032 && !ai.finished) {
+    ai.pause = 1.2;
+    if (Math.random() < Math.min(0.95, aiPace() * 1.6 - 0.75)) { ai.glisse = Math.sign(tourne); ai.tGlisse = 0; }
+  }
+  if (ai.glisse) {
+    ai.tGlisse += dt;
+    if (tourne * ai.glisse < 0.016 || ai.speed < 10 || ai.tGlisse > 2.2 || ai._fly) {
+      const t = TURBOS[niveauTurbo(ai.tGlisse) - 1];
+      if (t && !ai._fly) { ai.elan = t.duree; ai.speed += t.coup * 0.6; }
+      ai.glisse = 0; ai.pause = 0.6;
+    }
   }
 
-  if (ai.padTime > 0) { ai.padTime -= dt; ai.speed = Math.min(ai.targetSpeed * 1.3, ai.speed + 24 * dt); }
+  // Une erreur de temps en temps : il arrive trop vite, élargit, puis perd de l'élan.
+  ai.faute -= dt * (state.aiDifficulty === 'facile' ? 1.7 : 0);
+  if (ai.faute <= 0 && L.v(ai.arc + ai.speed * 0.5) < 26 && ai.speed > 16) { ai.enFaute = 1.1; ai.faute = 22 + Math.random() * 25; }
+  if (ai.enFaute > 0) {
+    ai.enFaute -= dt; vise *= ai.enFaute > 0.5 ? 1.12 : 0.8;
+    but -= Math.sign(L.off(ai.arc + 6) || 1) * 2;
+    if (ai.speed > 12 && Math.random() < 0.5) spawnDust(ai.group.position.x, ai.group.position.y + 0.15, ai.group.position.z, [0.97, 0.94, 0.9], (Math.random() - 0.5) * 1.5, 1.3, (Math.random() - 0.5) * 1.5, 0.8);
+  }
+
+  // ── Les autres voitures : il les voit, choisit un côté pour doubler, sinon il lève le pied ──
+  const larg = 1.5 * activeCarScale, long = 2.36 * activeCarScale, autres = [];
+  for (let i = 0; i < aiState.activeCount; i++) if (aiState.cars[i] !== ai) autres.push(aiState.cars[i]);
+  if (aiState.joueur && aiState.joueur.la) autres.push(aiState.joueur);
+  const ecart = o => { const d = o.arc - ai.arc; return state.roadClosed ? d - T * Math.round(d / T) : d; };
+  let devant = null, dDevant = 1e9;
+  for (const o of autres) { const d = ecart(o); if (d > 0 && d < 5 + ai.speed * 0.7 && d < dDevant && Math.abs(o.lateral - ai.lateral) < larg + 0.5 && (ai.speed - o.speed > -1.5 || d < 5)) { devant = o; dDevant = d; } }
+  ai.tCote -= dt;
+  if (devant) {
+    const libre = lat => Math.abs(lat) <= L.demi && !autres.some(o => o !== devant && Math.abs(o.lateral - lat) < larg + 0.2 && Math.abs(ecart(o)) < 6);
+    if (ai.tCote <= 0) {
+      const choix = [devant.lateral + larg + 0.8, devant.lateral - larg - 0.8].filter(libre).sort((x, y) => Math.abs(x - but) + Math.abs(x - ai.lateral) - Math.abs(y - but) - Math.abs(y - ai.lateral));
+      ai.cote = choix.length ? Math.sign(choix[0] - devant.lateral) : 0; ai.tCote = 0.9;
+    }
+    if (ai.cote) but = devant.lateral + ai.cote * (larg + 0.8);
+    // Trop près derrière : il lève le pied, plus ou moins selon son caractère.
+    if (dDevant < long + 1 + Math.max(0, ai.speed - devant.speed) * (0.55 - 0.3 * ai.fougue) && Math.abs(devant.lateral - ai.lateral) < larg) vise = Math.min(vise, Math.max(4, devant.speed + (ai.fougue > 0.7 ? 1.5 : -0.5)));
+  }
+  // Côte à côte : il laisse la place.
+  for (const o of autres) if (Math.abs(ecart(o)) < long + 0.8) but = ai.lateral > o.lateral ? Math.max(but, o.lateral + larg + 0.3) : Math.min(but, o.lateral - larg - 0.3);
+  but = Math.max(-L.demi, Math.min(L.demi, but));
+
+  // Accélération / freinage calqués sur la voiture du joueur ; après l'arrivée, il finit en roue libre.
+  if (ai.finished) vise = Math.min(vise, 14);
+  const push = car.accel * R.gaz * grip * (booste ? 2.1 : 1) * Math.max(0, 1 - (ai.speed / vMax) ** 2);
+  const avant = ai.speed;
+  if (ai.speed < vise) ai.speed = Math.min(vise, ai.speed + push * dt);
+  else ai.speed = Math.max(vise, ai.speed - (car.brake || 28) * R.frein * grip * dt);
+  if (ai.padTime > 0) ai.padTime -= dt;
+  ai._acc = (ai._acc || 0) + ((ai.speed - avant) / Math.max(dt, 1e-3) - (ai._acc || 0)) * (1 - Math.exp(-dt * 7));
   checkPads(ai, ai.group.position);
-
-  // Advance along the path
   ai.arc += ai.speed * dt;
 
-  // ── Ligne de course « vivante » : vise l'intérieur du virage (corde) puis
-  // revient vers son couloir en ligne droite. Bornée à la route + lissée.
-  // L'orientation réelle (anti-crabe) est gérée dans updateAIVisual. ──
+  // Il change de ligne avec de l'inertie, limité par l'adhérence.
+  const aLat = 10 * R.cote;
+  ai.latV += Math.max(-aLat, Math.min(aLat, 14 * (but - ai.lateral) - 6.5 * ai.latV)) * dt;
+  const vLat = Math.min(9, Math.min(0.22, ai.speed * 0.012) * ai.speed + 30 * ai.secoue);             // une voiture ne se décale qu'en avançant, sauf si on la pousse
+  ai.latV = Math.max(-vLat, Math.min(vLat, ai.latV));
+  ai.lateral += ai.latV * dt;
   const maxLat = Math.max(0.3, state.roadWidth * 0.5 - 0.85 * activeCarScale - 0.18);
-  const apexAmt = Math.min(1, Math.abs(curve) * 1.8);
-  const apexLat = Math.sign(curve) * apexAmt * maxLat * 0.7;     // corde (intérieur du virage)
-  const laneLat = (ai.laneBias || 0) * maxLat * 0.45;            // couloir perso (lignes droites)
-  let targetLat = apexLat + laneLat * (1 - apexAmt);
-  targetLat = Math.max(-maxLat, Math.min(maxLat, targetLat));
-  ai.lateral += (targetLat - ai.lateral) * (1 - Math.exp(-dt * 1.6));   // approche douce
+  if (Math.abs(ai.lateral) > maxLat) { ai.lateral = Math.sign(ai.lateral) * maxLat; ai.latV *= -0.2; }
 
   // Lap tracking — crossings of the finish line
-  if (state.roadClosed && aiState.totalLen > 0) {
+  if (state.roadClosed && aiState.totalLen > 0 && !ai.finished) {
     const newLap = ai.arc >= 0 ? Math.floor(ai.arc / aiState.totalLen) + 1 : 0;
     if (newLap !== ai.lap) {
       const now = performance.now();
@@ -6974,6 +7115,51 @@ function updateAI(ai, dt) {
   }
 
   updateAIVisual(ai, dt);
+}
+
+// ────────── CHOCS ENTRE VOITURES ──────────
+// À la Mario Kart : ça rebondit, surtout sur le côté, sans casser la course. Le plus lourd pousse le plus léger.
+const MASSES = { kart: 0.8, suv: 1.2, pompier: 1.5 };
+const REBOND = 0.55, COUP_MINI = 2.2;        // part de la vitesse rendue ; poussée ajoutée à chaque nouveau contact (m/s)
+const _contacts = new Map();
+function chocsVoitures(dt) {
+  if (state.countdownActive || !state.testMode) return;
+  const V = [], ech = activeCarScale, now = performance.now();
+  if (!race.finished && !multi.isSpectator) { const m = car.heading - car.driftAngle; V.push({ id: 'moi', moi: 1, x: car.position.x, y: car.position.y, z: car.position.z, h: car.heading, vx: Math.sin(m) * car.velocity + car.pousX, vz: Math.cos(m) * car.velocity + car.pousZ, m: MASSES[carConfig.style] || 1 }); }
+  if (multi.active) for (const id in multi.remotes) { const r = multi.remotes[id], p = multi.players.find(q => q.id === id); if (!r.group || !r.group.visible || r._vel == null || !p || p._finished) continue;
+    const g = r.group.position; V.push({ id, loin: 1, x: g.x, y: g.y, z: g.z, h: r._h, vx: Math.sin(r._h) * r._vel, vz: Math.cos(r._h) * r._vel, m: MASSES[p.carStyle] || 1 }); }
+  else for (let i = 0; i < (aiState.activeCount || 0); i++) { const a = aiState.cars[i], p = aiState.cumLen && samplePath(a.arc); if (!p || !a.group.visible) continue;
+    const c = Math.cos(p.heading), s = Math.sin(p.heading), g = a.group.position; V.push({ id: i, ai: a, c, s, x: g.x, y: g.y, z: g.z, h: a._yaw ?? p.heading, vx: s * a.speed + c * a.latV, vz: c * a.speed - s * a.latV, m: 1 }); }
+  const bouge = (o, dx, dz) => { o.x += dx; o.z += dz;
+    if (o.moi) { car.position.x += dx; car.position.z += dz; }
+    else if (o.ai) { o.ai.arc += dx * o.s + dz * o.c; o.ai.lateral += dx * o.c - dz * o.s; } };
+  const pousse = (o, ix, iz, force) => { o.vx += ix; o.vz += iz;
+    if (o.moi) {                                                       // le long de la voiture : change sa vitesse ; de côté : elle est déportée
+      const fx = Math.sin(car.heading), fz = Math.cos(car.heading), f = ix * fx + iz * fz;
+      car.velocity = Math.max(Math.min(car.velocity, 0), car.velocity + f * 0.8); car.pousX += (ix - f * fx) * 1.4; car.pousZ += (iz - f * fz) * 1.4;
+      const p = Math.hypot(car.pousX, car.pousZ); if (p > 9) { car.pousX *= 9 / p; car.pousZ *= 9 / p; }
+    } else if (o.ai) { o.ai.speed = Math.max(0, o.ai.speed + (ix * o.s + iz * o.c) * 0.8); o.ai.latV = Math.max(-9, Math.min(9, o.ai.latV + (ix * o.c - iz * o.s) * 1.4)); if (force) { o.ai.secoue = Math.min(0.3, o.ai.secoue + force * 0.03); o.ai.tCote = 0; } } };
+  for (let i = 0; i < V.length; i++) for (let j = 0; j < i; j++) {
+    const A = V[i], B = V[j]; if ((A.loin && B.loin) || Math.abs(A.y - B.y) > 1.3 || Math.hypot(A.x - B.x, A.z - B.z) > 3 * ech) continue;
+    // Chaque voiture = un rond à l'avant, un rond à l'arrière ; on garde le contact le plus profond.
+    let prof = 0, nx = 0, nz = 0, cx = 0, cz = 0, lA = 0, lB = 0; const r = 0.76 * ech;
+    for (const a of [-0.55, 0.55]) for (const b of [-0.55, 0.55]) {
+      const ax = A.x + Math.sin(A.h) * a * ech, az = A.z + Math.cos(A.h) * a * ech, bx = B.x + Math.sin(B.h) * b * ech, bz = B.z + Math.cos(B.h) * b * ech, dx = ax - bx, dz = az - bz, d = Math.hypot(dx, dz);
+      if (2 * r - d > prof) { prof = 2 * r - d; if (d > 1e-3) { nx = dx / d; nz = dz / d; } else { nx = Math.cos(B.h); nz = -Math.sin(B.h); } cx = (ax + bx) / 2; cz = (az + bz) / 2; lA = a; lB = b; }
+    }
+    if (!prof) continue;
+    const pA = B.loin ? 0.5 : B.m / (A.m + B.m), pB = 1 - pA, cle = A.id + '|' + B.id, neuf = now - (_contacts.get(cle) || -1e9) > 250;
+    _contacts.set(cle, now);
+    bouge(A, nx * prof * pA, nz * prof * pA); bouge(B, -nx * prof * pB, -nz * prof * pB);
+    const vers = -((A.vx - B.vx) * nx + (A.vz - B.vz) * nz); if (vers <= 0 && !neuf) continue;
+    const J = Math.min(16, Math.max(0, vers) * (neuf ? 1 + REBOND : 1) + (neuf ? COUP_MINI : 0)), force = neuf ? Math.max(0, vers) + 1 : 0;
+    pousse(A, nx * J * pA, nz * J * pA, force); pousse(B, -nx * J * pB, -nz * J * pB, force);
+    if (!neuf) continue;
+    for (const [o, l, sens] of [[A, lA, 1], [B, lB, -1]]) if (o.moi) car.yawRate += Math.max(-1.3, Math.min(1.3, l * (nx * Math.cos(o.h) - nz * Math.sin(o.h)) * sens * J * 0.35));   // tapée à l'arrière, elle pivote
+    if (typeof window !== 'undefined' && window.__chocs !== undefined) window.__chocs++;
+    if (A.moi || B.moi) { _camState.shake = Math.max(_camState.shake || 0, Math.min(0.5, 0.08 + force * 0.03)); GameAudio.sample('crash', { vol: Math.min(0.5, 0.1 + force * 0.03), rate: 0.75 + Math.random() * 0.1 }); }
+    for (let k = 0; k < Math.min(8, 2 + force); k++) spawnDust(cx, A.y + 0.4, cz, [0.97, 0.94, 0.9], (Math.random() - 0.5) * 4, 1 + Math.random() * 2, (Math.random() - 0.5) * 4, 0.45);
+  }
 }
 
 // ────────── SCOREBOARD ──────────
@@ -6997,7 +7183,7 @@ function renderScoreboard() {
     color: myColorHex,
     lap: race.active ? race.lap : 0,
     progress: getPlayerProgress(),
-    finished: race.finished,
+    finished: race.finished, ms: race.finishTimeMs,
   }];
   if (multi.active) {
     for (const p of multi.players) {
@@ -7014,12 +7200,12 @@ function renderScoreboard() {
       const ai = aiState.cars[i];
       racers.push({
         isPlayer: false, name: 'Bot ' + ai.name, color: colorHex(ai.color),
-        lap: ai.lap, progress: ai.arc, finished: ai.finished,
+        lap: ai.lap, progress: ai.arc, finished: ai.finished, ms: ai.finishTimeMs,
       });
     }
   }
   if (multi.active && multi.isSpectator) racers.shift();
-  racers.sort((a, b) => b.progress - a.progress);
+  racers.sort((a, b) => !multi.active && (a.finished || b.finished) ? (a.finished && b.finished ? a.ms - b.ms : a.finished ? -1 : 1) : b.progress - a.progress);
 
   $('scoreboard').innerHTML = racers.map((r, i) => `
     <div class="score-row${r.isPlayer ? ' me' : ''}${r.finished ? ' finished' : ''}">
@@ -7105,12 +7291,18 @@ function showRaceResults() {
 
 // ────────── DIFFICULTY ──────────
 state.aiDifficulty = 'difficile';
-// Multiplicateurs de vitesse cible des IA. Base ~23 m/s (le joueur plafonne à 32).
-const DIFF_MULT = { facile: 0.78, difficile: 0.94, impossible: 1.08 };
-// Campagne : adversaires tranquilles au début, au niveau choisi à partir du dernier tiers.
+try { const d = localStorage.getItem('terrain-editor:difficulte'); if (['facile', 'difficile', 'impossible'].includes(d)) state.aiDifficulty = d; } catch (_) {}
+function choisirDifficulte(d) {
+  state.aiDifficulty = d;
+  try { localStorage.setItem('terrain-editor:difficulte', d); } catch (_) {}
+  document.querySelectorAll('[data-diff]').forEach(x => x.classList.toggle('active', x.dataset.diff === d));
+}
+// Niveau des adversaires : part de ce que la voiture sait faire (même moteur, mêmes boosts que le joueur).
+const DIFF_MULT = { facile: 0.84, difficile: 1.16, impossible: 1.3 };
+// Mode Histoire, en Facile : adversaires plus tranquilles sur les premiers circuits.
 function aiPace() {
   const i = CAMPAIGN.findIndex(c => 'camp:' + c.id === state.currentCircuitId);
-  return (DIFF_MULT[state.aiDifficulty] || 1) * (i < 0 ? 1 : Math.min(1, 0.84 + i * 0.025));
+  return (DIFF_MULT[state.aiDifficulty] || 1) * (i < 0 || state.aiDifficulty !== 'facile' ? 1 : Math.min(1, 0.94 + i * 0.004));
 }
 
 // ────────── COUNTDOWN ──────────
@@ -10923,7 +11115,7 @@ function openPreRace(id, retour = renderCircuitsList) {
         </div>
       </div>
     </div>
-    <div class="pr-panel">${todBandHTML()}${meteoBandHTML(false)}${raceOptsHTML()}</div>
+    <div class="pr-panel">${todBandHTML()}${meteoBandHTML()}${raceOptsHTML()}</div>
     <button class="pr-go" id="preraceGo"><span class="pr-go-flag"></span>GO !</button>
   `;
   const back = $('preraceBack'); if (back) back.addEventListener('click', () => retour());
@@ -12180,8 +12372,10 @@ function enforceCornerWalls() {
   const s = splineSamples[i], t = splineTangents[i];
   if (car.position.y > s.y + 1.6) return;            // passé par-dessus en vol
   const latNow = ((car.position.x - s.x) * t.z - (car.position.z - s.z) * t.x) * side;
-  const lim = state.roadWidth / 2 + CORNER_WALL_OFF - CAR_RADIUS;
-  if (latNow <= lim || latNow > lim + 4) return;     // au-delà : déjà dehors, on laisse revenir
+  // Retient côté piste. Déjà dehors : on laisse revenir en roulant, sans jamais tirer la voiture vers la route.
+  const mur = state.roadWidth / 2 + CORNER_WALL_OFF, avant = ((car._avX - s.x) * t.z - (car._avZ - s.z) * t.x) * side;
+  const lim = mur - CAR_RADIUS;
+  if (latNow <= lim || avant >= mur || latNow < avant) return;
   car.position.x -= t.z * side * (latNow - lim);
   car.position.z += t.x * side * (latNow - lim);
   const v0 = Math.abs(car.velocity);
@@ -12290,8 +12484,8 @@ const _padArrowTex = _padCanvas(256, 128, (g, w, h) => {
   for (const y of [-h, 0, h]) { g.beginPath(); g.moveTo(10, y + 92); g.lineTo(w / 2, y + 12); g.lineTo(w - 10, y + 92); g.lineTo(w - 10, y + 150); g.lineTo(w / 2, y + 70); g.lineTo(10, y + 150); g.fill(); }
 });
 _padArrowTex.wrapT = THREE.RepeatWrapping;
-const _padMat = (map, k) => new THREE.MeshBasicMaterial({ map, transparent: true, depthWrite: false, toneMapped: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -14 - k, polygonOffsetUnits: -14 - k });
-const _padPlateMat = _padMat(_padPlateTex, 0), _padArrowMat = _padMat(_padArrowTex, 4);
+const _padMat = (map, k) => new THREE.MeshBasicMaterial({ map, transparent: true, depthWrite: false, toneMapped: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1 - k, polygonOffsetUnits: -1 - k });     // à plat sur la route : plus décalée, elle passerait devant les roues
+const _padPlateMat = _padMat(_padPlateTex, 0), _padArrowMat = _padMat(_padArrowTex, 1);
 const _padFinMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5 });
 const _padGlowMat = new THREE.MeshBasicMaterial({ color: 0xffb52e, toneMapped: false });
 function rebuildPads() {
@@ -12318,8 +12512,8 @@ function rebuildPads() {
       g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); g.setIndex(idx);
       const m = new THREE.Mesh(g, mat); m.renderOrder = order; padGroup.add(m);
     };
-    sheet(PAD_HALF_W, PAD_LEN / 2, 0.16, _padPlateMat, 1, 11);
-    sheet(PAD_HALF_W - 0.62, PAD_LEN / 2 - 0.62, 0.18, _padArrowMat, 4, 12);
+    sheet(PAD_HALF_W, PAD_LEN / 2, 0.126, _padPlateMat, 1, 11);
+    sheet(PAD_HALF_W - 0.62, PAD_LEN / 2 - 0.62, 0.13, _padArrowMat, 4, 12);
     // Ailerons : hors de la chaussée, et jamais sur une autre portion de piste ni sur un pont.
     const solid = [], glow = [], off = state.roadWidth / 2 + 1.25;
     if (sampleSegmentType[i0] !== 'bridge') for (const sd of [-1, 1]) for (let k = 0; k < 3; k++) {
@@ -12360,17 +12554,44 @@ function checkPads(c, pos) {
 const CAMP_KEY = 'terrain-editor:campaign';
 function isCampaignId(id) { return typeof id === 'string' && id.startsWith('camp:'); }
 let _campCache = null;
+// Records d'avant la conduite plus lourde (décembre 2026, sans « v ») : la voiture allait plus vite, ils seraient
+// imbattables. On les allonge comme les temps des médailles : la médaille gagnée reste la même ; le fantôme part.
+const ANCIENS_AUTEURS = { premier: 14417, clairiere: 18833, plage: 20750, ponts: 23783, desert: 22583, epingles: 26983, altitude: 29550, foret: 28433, vitesse: 30033, final: 34117 };
+const ANCIENS_TEMPS = { pluie: 1.12, orage: 1.18, neige: 1.265 };
+function convertirRecords(all) {
+  for (const [cle, r] of Object.entries(all)) {
+    if (!r || r.v) continue;
+    const [id, m = 'sec'] = cle.split('@'), c = CAMPAIGN.find(x => x.id === id);
+    if (c && ANCIENS_AUTEURS[id]) r.bestLapMs *= c.authorMs / ANCIENS_AUTEURS[id] * (METEO[m]?.temps || 1) / (ANCIENS_TEMPS[m] || METEO[m]?.temps || 1);
+    r.ghost = null; r.v = 2;
+  }
+}
 function campaignProgress() {
   if (_campCache) return _campCache;
   try { _campCache = JSON.parse(localStorage.getItem(CAMP_KEY)) || {}; } catch (_) { _campCache = {}; }
+  convertirRecords(_campCache);
   return _campCache;
+}
+// Fantôme allégé pour la sauvegarde : 10 positions par seconde, arrondies (environ 80 Ko → 12 Ko).
+function ghostLeger(g) {
+  if (g.leger || !Array.isArray(g.samples)) return g;
+  const r = (v, k) => Math.round(v * k) / k, n = g.samples.length;
+  return { leger: 1, lapMs: g.lapMs, samples: g.samples.filter((s, i) => i % 3 === 0 || i === n - 1).map(s => ({ t: Math.round(s.t), x: r(s.x, 100), y: r(s.y, 100), z: r(s.z, 100), h: r(s.h, 1000) })) };
 }
 function saveCampaignRecord(id, lapMs, ghostRec) {
   const all = campaignProgress();
   const old = all[id];
   if (old && old.bestLapMs <= lapMs) return false;
-  all[id] = { bestLapMs: lapMs, bestLapDate: Date.now(), ghost: ghostRec || null };
-  try { localStorage.setItem(CAMP_KEY, JSON.stringify(all)); } catch (e) { console.warn('Progression non enregistrée :', e); }
+  all[id] = { bestLapMs: lapMs, bestLapDate: Date.now(), ghost: ghostRec || null, v: 2 };
+  for (const r of Object.values(all)) if (r.ghost) r.ghost = ghostLeger(r.ghost);
+  // Plus de place : on lâche les fantômes les plus vieux, jamais les temps.
+  for (;;) {
+    try { localStorage.setItem(CAMP_KEY, JSON.stringify(all)); break; } catch (e) {
+      const vieux = Object.values(all).filter(r => r.ghost).sort((a, b) => a.bestLapDate - b.bestLapDate)[0];
+      if (!vieux) { console.warn('Progression non enregistrée :', e); break; }
+      vieux.ghost = null;
+    }
+  }
   return true;
 }
 // Un record par météo : « foret » au sec, « foret@orage » sous l'orage.
@@ -12389,6 +12610,8 @@ function campaignMedal(c) { const b = campaignBest(c); return b ? b.medal : null
 function campaignUnlocked() {
   return OPEN_AT_START + CAMPAIGN.filter(c => campaignMedal(c)).length;
 }
+// Ouvert : dans les premiers, ou déjà gagné (l'ordre des circuits a changé depuis).
+function campaignOpen(i, open = campaignUnlocked()) { return i < open || !!campaignMedal(CAMPAIGN[i]); }
 
 const _campTracks = {};
 function campaignTrack(c) {
@@ -12410,26 +12633,32 @@ function circuitArt(c) {
 }
 // Affiche d'un circuit : photo prise dans le jeu, avec son décor et sa météo (docs/outils/photo-accueil.mjs).
 function affiche(id, taille = '') { return `img/c/${id}${RENDU ? '-r' : ''}${taille}.webp`; }
-// Pastille météo des cartes : celle du circuit, ou celle choisie au-dessus.
+// Temps annoncé sur les cartes : celui du circuit, ou celui choisi dans la liste.
 function syncCampaignMeteo() {
-  document.querySelectorAll('.camp-meteo').forEach(e => { const m = METEO[state.meteoChoisie || e.dataset.m]; e.textContent = m.emoji; e.title = m.nom; });
+  document.querySelectorAll('#campaignList [data-m]').forEach(e => { const m = METEO[state.meteoChoisie || e.dataset.m]; e.title = m.nom; const t = e.querySelector('.camp-temps'); if (t) t.textContent = ' · ' + m.nom; });
 }
+$('campaignMeteo').innerHTML = '<option value="">Celle du circuit</option>' + Object.entries(METEO).map(([k, m]) => `<option value="${k}">${m.nom}</option>`).join('');
+$('campaignMeteo').addEventListener('change', e => { state.meteoChoisie = e.target.value || null; syncCampaignMeteo(); });
+$('campaignDiff').addEventListener('change', e => choisirDifficulte(e.target.value));
 function openCampaign() {
   campaignTab('histoire');
+  $('campaignDiff').value = state.aiDifficulty;
   state.meteoChoisie = null;
-  $('campaignMeteo').innerHTML = meteoBandHTML(true);
-  const open = campaignUnlocked();
-  const won = CAMPAIGN.filter(c => campaignMedal(c)).length;
-  $('campaignCount').textContent = won + ' / ' + CAMPAIGN.length + ' médailles';
-  $('campaignList').innerHTML = CAMPAIGN.map((c, i) => {
-    const locked = i >= open;
-    const rec = campaignBest(c), medal = rec && rec.medal;
-    return `<button class="camp-card${locked ? ' locked' : ''}" data-camp="${c.id}" ${locked ? 'disabled' : ''} style="--tint:${THEME_TINT[c.theme]};--art:url(${affiche(c.id, '-mini')})">
-      <span class="camp-map">${trackSVG(campaignTrack(c).pts)}<span class="camp-num">${i + 1}</span><span class="camp-meteo" data-m="${c.meteo || 'sec'}"></span></span>
+  $('campaignMeteo').value = '';
+  const open = campaignUnlocked(), gagnes = CAMPAIGN.filter(c => campaignMedal(c));
+  const suivant = CAMPAIGN.findIndex((c, i) => campaignOpen(i, open) && !campaignMedal(c));
+  $('campaignCount').textContent = gagnes.length + ' / ' + CAMPAIGN.length + ' médailles';
+  const carte = (c, i) => {
+    const locked = !campaignOpen(i, open), rec = campaignBest(c), medal = rec && rec.medal;
+    return `<button class="camp-card${locked ? ' locked' : ''}${i === suivant ? ' suivant' : ''}" data-camp="${c.id}" data-m="${c.meteo || 'sec'}" ${locked ? 'disabled' : ''} style="--tint:${THEME_TINT[c.theme]};--art:url(${affiche(c.id, '-mini')})">
+      <span class="camp-map">${trackSVG(campaignTrack(c).pts)}<span class="camp-num">${i + 1}</span>${medal ? `<span class="medal-dot medal-${medal}" role="img" aria-label="Médaille ${MEDAL_NAME[medal]}"></span>` : ''}</span>
       <span class="camp-name">${c.name}</span>
-      <span class="camp-info">${locked ? '🔒 Encore ' + (i + 1 - open) + ' médaille' + (i + 1 - open > 1 ? 's' : '')
-        : rec ? (medal ? `<span class="medal-dot medal-${medal}"></span>${MEDAL_NAME[medal]} · ` : '') + fmtTime(rec.ms) + (rec.meteo !== 'sec' ? ' ' + METEO[rec.meteo].emoji : '') : 'À découvrir'}</span>
+      <span class="camp-info">${locked ? '🔒 Encore ' + (i + 1 - open) + ' médaille' + (i + 1 - open > 1 ? 's' : '') : (rec ? fmtTime(rec.ms) : 'À découvrir') + '<span class="camp-temps"></span>'}</span>
     </button>`;
+  };
+  $('campaignList').innerHTML = NIVEAUX.map((nom, k) => {
+    const L = CAMPAIGN.slice(k * 10, k * 10 + 10);
+    return `<h3 class="camp-niveau">${nom}<small>${L.filter(c => gagnes.includes(c)).length} / ${L.length}</small></h3><div class="camp-grid">${L.map((c, i) => carte(c, k * 10 + i)).join('')}</div>`;
   }).join('');
   syncCampaignMeteo();
   openModal('campaignModal');
@@ -12465,7 +12694,7 @@ document.addEventListener('click', e => {
 });
 
 function multiCampaignEntries() {
-  return CAMPAIGN.slice(0, campaignUnlocked()).map(c => ({ id: 'camp:' + c.id, name: c.name, svg: trackSVG(campaignTrack(c).pts), bestLapMs: campaignProgress()[c.id]?.bestLapMs ?? null }));
+  return CAMPAIGN.filter((c, i) => campaignOpen(i)).map(c => ({ id: 'camp:' + c.id, name: c.name, svg: trackSVG(campaignTrack(c).pts), bestLapMs: campaignProgress()[c.id]?.bestLapMs ?? null }));
 }
 
 function loadCampaignCircuit(c) {
@@ -12504,7 +12733,7 @@ function syncCampaignResult() {
   const btn = $('raceEndNextBtn');
   const i = CAMPAIGN.findIndex(c => 'camp:' + c.id === state.currentCircuitId);
   const next = i >= 0 ? CAMPAIGN[i + 1] : null;
-  const ok = !!next && !multi.active && i + 1 < campaignUnlocked();
+  const ok = !!next && !multi.active && campaignOpen(i + 1);
   btn.style.display = ok ? '' : 'none';
   $('raceEndReplayBtn').classList.toggle('primary', !ok);
   btn.onclick = ok ? () => { exitTestMode(); state.meteoChoisie = null; playCampaign(next.id); } : null;
@@ -12795,7 +13024,7 @@ function autopilotInput() {
     const a = at(d), b = at(d + 6), c = at(d + 12);
     let t = Math.atan2(c.x - b.x, c.z - b.z) - Math.atan2(b.x - a.x, b.z - a.z);
     t = Math.abs(Math.atan2(Math.sin(t), Math.cos(t))) / 6;
-    if (t > 0.004) vOk = Math.min(vOk, Math.sqrt(car.latGrip * route().cote * 0.74 / t + 2 * 26 * route().frein * Math.max(0, d - 8)));
+    if (t > 0.004) vOk = Math.min(vOk, Math.sqrt(car.latGrip * route().cote * 0.74 / t + 2 * 0.62 * car.brake * route().frein * Math.max(0, d - 8)));
   }
   const out = { steer: Math.max(-1, Math.min(1, err * 3.2)), drive: v > vOk + 0.5 ? -1 : 1 };
   if (autopilot.human) {
@@ -12816,7 +13045,7 @@ const autopilot = { on: new URLSearchParams(location.search).has('pilote'), huma
 // et l'ouverture d'un circuit d'avant la refonte (sans hauteurs, route de 5,5 m).
 if (autopilot.on) window.essaiSauvegarde = () => {
   const snap = () => ({ pts: roadPoints.length, h: roadPoints.map(p => p.h == null ? null : p.h.toFixed(2)).join(), pads: state.pads.length, blocs: (state.pieces || []).join(' '), pont: segmentTypes.filter(x => x === 'bridge').length, larg: state.roadWidth });
-  loadCampaignCircuit(CAMPAIGN[3]);
+  loadCampaignCircuit(CAMPAIGN.find(c => c.id === 'ponts'));
   const a = snap(), txt = JSON.stringify(buildSaveData());
   startBlankCircuit();
   const ok = isValidCircuitData(JSON.parse(txt)) && applySaveData(JSON.parse(txt)), b = snap();
@@ -13966,16 +14195,14 @@ function raceOptsHTML() {
 }
 // ── Météo : celle du circuit, ou choisie avant de lancer ; jamais pendant la course ──
 state.meteoChoisie = null;                                   // null = celle du circuit
-function meteoBandHTML(duCircuit) {
-  const pill = (k, t) => `<button type="button" class="pill${(state.meteoChoisie || (duCircuit ? '' : 'sec')) === k ? ' active' : ''}" data-meteo="${k}">${t}</button>`;
-  return `<div class="meteo-choix"><span class="meteo-titre">Météo</span>${duCircuit ? pill('', 'Celle du circuit') : ''}${Object.entries(METEO).map(([k, m]) => pill(k, m.emoji + ' ' + m.nom)).join('')}</div>`;
+function meteoBandHTML() {
+  return `<div class="meteo-choix"><span class="meteo-titre">Météo</span>${Object.entries(METEO).map(([k, m]) => `<button type="button" class="pill${(state.meteoChoisie || 'sec') === k ? ' active' : ''}" data-meteo="${k}">${m.emoji} ${m.nom}</button>`).join('')}</div>`;
 }
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-meteo]');
   if (!b) return;
   state.meteoChoisie = b.dataset.meteo || null;
   document.querySelectorAll('[data-meteo]').forEach(x => x.classList.toggle('active', x === b));
-  syncCampaignMeteo();
 });
 
 // Délégation : tout bouton [data-tod] (éditeur ou modal) change le moment.
@@ -13994,8 +14221,7 @@ document.addEventListener('click', e => {
 document.addEventListener('click', e => {
   const d = e.target.closest('[data-diff]');
   if (d) {
-    state.aiDifficulty = d.dataset.diff;
-    document.querySelectorAll('[data-diff]').forEach(x => x.classList.toggle('active', x.dataset.diff === state.aiDifficulty));
+    choisirDifficulte(d.dataset.diff);
     return;
   }
   const a = e.target.closest('[data-ai]');
@@ -14245,15 +14471,14 @@ function tick() {
     updateHeadlights();
     updateLampLights();
     updateOpponentLights();
-    for (let i = 0; i < (aiState.activeCount || 0); i++) {
-      updateAI(aiState.cars[i], dt);
-    }
+    updateAdversaires(dt);
     updateGhost();
     if (multi.active) {
       updateRemotes(dt);
       sendStateThrottled(dt);
       updateFinishCountdown();
     }
+    chocsVoitures(dt);
     updateParticles(dt);
     updateProps(dt);
     updateWaterWaves(now * 0.001);

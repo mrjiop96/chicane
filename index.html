@@ -84,7 +84,7 @@
     #splash .sl-tip { font-size: 15px; font-weight: 600; color: #5b3a26; }
     @keyframes slspin { to { transform: rotate(360deg); } }
   </style>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=69ea60e9">
 </head>
 <body>
 <div id="splash">
@@ -520,6 +520,9 @@
       <div class="start-btn-mini-icon" id="fullscreenIcon">⛶</div>
       <div class="start-btn-mini-label" id="fullscreenLabel">Plein écran</div>
     </button>
+    <button class="start-btn-mini" id="startBruitsBtn" aria-pressed="true" aria-label="Bruits des menus" title="Bruits des menus">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5" fill="currentColor"/><circle cx="17.5" cy="16" r="2.5" fill="currentColor"/><path class="barre" d="M3 3l18 18" stroke="#ff5a45" stroke-width="2.6"/></svg>
+    </button>
   </div>
 </div>
 
@@ -539,9 +542,12 @@
       <div class="camp-grid" id="mesCircuitsList"></div>
     </div>
     <div class="modal-body" data-camp-page="histoire">
-      <p class="camp-hint">Chaque médaille ouvre un circuit de plus. Flèches ou ZQSD pour rouler, Espace pour déraper : relâche au bon moment, ça donne un boost.</p>
-      <div id="campaignMeteo"></div>
-      <div class="camp-grid" id="campaignList"></div>
+      <div class="camp-haut">
+        <p class="camp-hint">Chaque médaille ouvre un circuit de plus.</p>
+        <label>Adversaires <select id="campaignDiff"><option value="facile">Faciles</option><option value="difficile">Difficiles</option><option value="impossible">Impossibles</option></select></label>
+        <label>Météo <select id="campaignMeteo"></select></label>
+      </div>
+      <div id="campaignList"></div>
     </div>
   </div>
 </div>
@@ -680,7 +686,7 @@
           <div><span><kbd>R</kbd></span>Revenir sur la piste</div>
           <div><span><kbd>C</kbd></span>Changer de vue</div>
         </div>
-        <div class="aide-astuce"><b>Le boost</b>Dérape dans le virage avec Espace, puis relâche en sortie : la voiture part d'un coup.</div>
+        <div class="aide-astuce"><b>Le boost</b>Dérape avec Espace, puis relâche : la voiture part d'un coup. Plus tu glisses longtemps, jusqu'à 2 secondes, plus le boost est fort. Trop tenu, ça ralentit et le boost est perdu.</div>
         <p class="aide-note">Sur téléphone, les commandes s'affichent à l'écran. <kbd>Échap</kbd> met en pause.</p>
       </section>
       <section data-aide-page="jouer" hidden>
@@ -917,12 +923,21 @@
 {
   "imports": {
     "three": "./vendor/three.module.min.js",
-    "three/addons/": "./vendor/jsm/"
+    "three/addons/": "./vendor/jsm/",
+    "./audio-data.js": "./audio-data.js?v=895c693e",
+    "./campaign.js": "./campaign.js?v=6a7c55e1",
+    "./decor3d.js": "./decor3d.js?v=45e0ce18",
+    "./meteo.js": "./meteo.js?v=281f1f02",
+    "./moteur-son.js": "./moteur-son.js?v=881f42a7",
+    "./pieces.js": "./pieces.js?v=f6ac6142",
+    "./pilotes.js": "./pilotes.js?v=3d172e69",
+    "./rendu.js": "./rendu.js?v=48d26ade",
+    "./voiture3d.js": "./voiture3d.js?v=babd9bca"
   }
 }
 </script>
 
-<script type="module" src="game.js"></script>
+<script type="module" src="game.js?v=7f12febd"></script>
 </body>
 </html>
 

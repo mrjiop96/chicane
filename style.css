@@ -202,7 +202,6 @@
   .meteo-choix .pill { padding: 8px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
   .meteo-choix .pill:hover { border-color: var(--accent-2); }
   .meteo-choix .pill.active { border-color: var(--accent); color: var(--accent); }
-  .camp-map .camp-meteo { position: absolute; right: 8px; top: 6px; font-size: 22px; line-height: 1; }
   #soundPop {
     position: fixed; bottom: 64px; right: 70px; z-index: 61;
     width: 210px; padding: 14px; border-radius: 12px;
@@ -437,6 +436,8 @@
     background: rgba(24,30,24,.55); color: var(--cream); font: 600 14px var(--play); cursor: pointer;
   }
   .start-btn-mini:hover { background: rgba(24,30,24,.8); }
+  #startBruitsBtn .barre { display: none; } #startBruitsBtn[aria-pressed="false"] .barre { display: inline; }
+  #startBruitsBtn[aria-pressed="false"] { color: #a9a396; }
 
   /* ── Affichage de course : gros chiffres posés sur l'image, sans boîtes ── */
   .rhud-top-center, .rhud-scoreboard, .rhud-speedo { background: none; border: 0; box-shadow: none; backdrop-filter: none; font-family: var(--play); color: var(--cream); text-shadow: 0 2px 0 rgba(50,28,16,.55), 0 2px 12px rgba(40,24,14,.45); }
@@ -459,7 +460,18 @@
   /* ── Campagne ── */
   .camp-modal { width: min(1080px, 96vw) !important; max-width: none !important; }
   .camp-count { margin-left: auto; margin-right: 14px; color: #ffd23a; font: 700 14px var(--play); }
-  .camp-hint { color: #c4bdb0; font: 400 14px/1.5 var(--play); margin-bottom: 14px; }
+  .camp-haut { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px 20px; }
+  .camp-haut .camp-hint { flex: 1 1 240px; }
+  .camp-hint { margin: 0; color: #c4bdb0; font: 400 14px/1.5 var(--play); }
+  .camp-haut label { flex-shrink: 0; font: 600 14px var(--play); color: var(--cream); }
+  .camp-haut select { margin-left: 8px; min-height: 42px; padding: 0 12px; border-radius: 9px; border: 1px solid #5a5f66; background: #14171b; color: #fff; font: 600 14px var(--play); }
+  .camp-haut select:focus-visible { outline: 3px solid #ffd23a; outline-offset: 2px; }
+  .modal-body .camp-niveau { display: flex; align-items: baseline; gap: 12px; margin: 22px 0 10px; font: 900 italic 26px var(--play); letter-spacing: 0; text-transform: none; color: var(--cream); }
+  .modal-body .camp-niveau:first-child { margin-top: 10px; }
+  .camp-niveau small { font: 600 14px var(--play); opacity: .75; }
+  .camp-map .medal-dot { position: absolute; right: 9px; top: 9px; width: 18px; height: 18px; }
+  .camp-card.suivant { outline: 3px solid #ffd23a; }
+  @media (max-width: 560px) { #campaignList .camp-grid { grid-template-columns: 1fr 1fr; gap: 10px; } }
   .camp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
   .camp-card { display: flex; flex-direction: column; text-align: left; padding: 0 0 11px; border: 0; border-radius: 12px; overflow: hidden; background: #2a2f36; color: #fff; cursor: pointer; font-family: var(--play); transition: transform .12s; }
   .camp-card:hover:not(:disabled) { transform: translateY(-3px); }

@@ -9,18 +9,18 @@ import * as THREE from 'three';
 // chute : ce qui tombe (n grains, vitesse, longueur, largeur, vent) ; mouille / blanc : état du sol
 export const METEO = {
   sec:        { nom: 'Beau temps', emoji: '☀️' },
-  pluie:      { nom: 'Pluie', emoji: '🌧️', temps: 1.12, route: { cote: 0.76, gaz: 0.95, frein: 0.78, vmax: 0.98, mou: 0.92, glisse: 0.15, rafale: 0 },
+  pluie:      { nom: 'Pluie', emoji: '🌧️', temps: 1.105, route: { cote: 0.80, gaz: 0.95, frein: 0.80, vmax: 0.98, mou: 0.95, glisse: 0.15, rafale: 0 },
                 soleil: 0.16, ciel: 1.0, gris: 0.85, couvert: 0.26, brume: [0.35, 0.62], teinte: 0x7f8b96, mouille: 1, gouttes: 0.6, vent: 0.35, son: 'pluie',
                 chute: { n: 7000, v: 17, long: 0.020, larg: 0.007, vent: 2, col: 0xb9c8d6, a: 0.34, boite: 26 } },
-  orage:      { nom: 'Orage', emoji: '⛈️', temps: 1.18, route: { cote: 0.68, gaz: 0.92, frein: 0.70, vmax: 0.96, mou: 0.88, glisse: 0.19, rafale: 0.6 },
+  orage:      { nom: 'Orage', emoji: '⛈️', temps: 1.145, route: { cote: 0.75, gaz: 0.92, frein: 0.75, vmax: 0.96, mou: 0.93, glisse: 0.19, rafale: 0.6 },
                 soleil: 0.06, ciel: 0.52, gris: 0.9, couvert: 0.34, brume: [0.2, 0.48], teinte: 0x48525e, mouille: 1, gouttes: 1, vent: 0.8, son: 'pluie', eclairs: true,
                 chute: { n: 11000, v: 20, long: 0.024, larg: 0.008, vent: 7, col: 0xa9bccd, a: 0.36, boite: 26 } },
-  neige:      { nom: 'Neige', emoji: '🌨️', temps: 1.265, route: { cote: 0.58, gaz: 0.85, frein: 0.58, vmax: 0.94, mou: 0.80, glisse: 0.25, rafale: 0 },
+  neige:      { nom: 'Neige', emoji: '🌨️', temps: 1.19, route: { cote: 0.70, gaz: 0.85, frein: 0.66, vmax: 0.94, mou: 0.90, glisse: 0.23, rafale: 0 },
                 soleil: 0.32, ciel: 1.25, gris: 0.8, couvert: 0.24, brume: [0.22, 0.5], teinte: 0xb4bfcb, blanc: 1, vent: 0.3, son: 'vent',
                 chute: { n: 7000, v: 2.4, long: 0.004, larg: 0.05, vent: 1.6, col: 0xffffff, a: 0.9, boite: 26, danse: 1 } },
   brouillard: { nom: 'Brouillard', emoji: '🌫️', temps: 1.045, route: { cote: 0.90, gaz: 0.98, frein: 0.90, vmax: 1, mou: 0.96, glisse: 0.06, rafale: 0 },
                 soleil: 0.22, ciel: 0.95, gris: 0.85, couvert: 0.3, brume: [0.015, 0.115], teinte: 0xa7afb5, mouille: 0.35, voile: 1, vent: 0.15, son: 'vent' },
-  sable:      { nom: 'Tempête de sable', emoji: '🏜️', temps: 1.13, route: { cote: 0.76, gaz: 0.88, frein: 0.84, vmax: 0.93, mou: 0.90, glisse: 0.16, rafale: 1.1 },
+  sable:      { nom: 'Tempête de sable', emoji: '🏜️', temps: 1.13, route: { cote: 0.79, gaz: 0.88, frein: 0.85, vmax: 0.93, mou: 0.94, glisse: 0.16, rafale: 1.1 },
                 soleil: 0.42, ciel: 0.85, gris: 0.3, couvert: 0.2, brume: [0.05, 0.27], teinte: 0xb98a55, voile: 1, vent: 1, son: 'vent', poudre: 0.55,
                 chute: { n: 8000, v: 0.6, long: 0.012, larg: 0.018, vent: 24, col: 0xe0b67c, a: 0.5, boite: 26, danse: 0.4 } },
 };
